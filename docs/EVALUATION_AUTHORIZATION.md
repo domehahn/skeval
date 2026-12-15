@@ -117,12 +117,22 @@ listed in `docs/EVALUATION_RECORD.md` ("Consumer contract"). Consumers must trea
   EA), emits a receipt with `mode: "evaluation"` and `evaluation_authorization_id` that `exec --production` consumers refuse; additionally
   reports observed file writes, observed denials (not just policy-derived) and per-run resource usage (cpu, peak memory, pids). Receipts are
   signed with the runtime key, whose id the verifier trusts.
-* **Interim bridge (what skeval does today against skrun `main`)**: skrun has no evaluation mode. The skeval adapter runs
-  `skrun exec --production --environment assurance-eval` with a decision envelope minted by the assurance authority key for that
-  environment; the runtime policy inside it is derived by skeval from the EA (network off, no secrets, limits). This reuses skrun's real
-  sandbox without re-implementing it, but: (a) the envelope is ALLOW-shaped; mitigated only by the environment name and by skrun refusing
-  envelopes for another environment, so an assurance skrun must never serve `production`; (b) skrun does not enforce memory/pid limits on
-  macOS and offers no observed file writes or stub channel; skeval observes the workspace itself (before/after tree), delivers model scripts
-  as files, and detects secret and network escapes with runner-planted canaries (see the record doc); (c) the receipt is not bound to the EA.
-  The record states `isolation.bridge: "skrun-production-envelope"` so a verifier policy can refuse the bridge once native mode exists
-  (`require_native_evaluation_mode`).
+* **Interim bridge (what skeval does today against skrun `main` @ `1bf5ced4`, Decision Contract v1)**: skrun has no evaluation mode, and
+  `skrun exec --production` starts only against a signed skgate **execution authorization** that it consumes at a gate (consume/status/complete,
+  signed answers). skeval's adapter (`pkg/sandbox.Skrun`) therefore asks an **Issuer** (skgate in assurance mode, `--issuer-url`) for ONE
+  execution authorization per case, bound to the tree digest, `run_id`, the single pinned command (`sh`), a runtime policy derived from the EA
+  (no network, no secrets, workspace write only if granted, timeout/output limits, **no `resource_limits`**: skrun's bubblewrap flags for them are
+  broken, see EVALUATION_RECORD.md section 8) and an `assurance-*` environment, and runs `skrun exec --production --environment assurance-x
+  --authorization ... --skgate-url ... --package <archive>`. skeval holds no skgate/decision key and cannot mint anything; the gate that
+  consumes the authorization belongs to the assurance authority. Weaknesses, stated plainly: (a) the object skrun consumes is ALLOW-shaped; it is
+  mitigated only by the `assurance-*` environment name, by an assurance skrun/skgate that never serve `production`, and by the Issuer refusing to
+  issue without a valid, unexpired, single-use EA; (b) skrun's receipt is bound to skgate's authorization, not to the EA (skeval records both and
+  the verifier re-verifies the EA itself); (c) only the pinned `sh` is identity-checked, not the interpreter it execs; (d) no observed
+  writes outside the workspace and no stub endpoint. The record states `isolation.bridge: "skrun-production-envelope"` so a verifier policy can
+  refuse the bridge once native mode exists (`require_native_evaluation_mode`).
+* **Issuer contract (skgate to implement)**: `POST <issuer-url>` with `{"RunID","ArtifactDigest","PackageDigest","Command","WorkspaceWrite",
+  "TimeoutSeconds","MaxOutputBytes"}` and `Authorization: Bearer <token>`; the Issuer must (1) hold the matching EA (not part of this request:
+  the assurance deployment correlates it by runner identity/task), (2) refuse when the EA is expired/used/another artifact, (3) answer
+  `{"signed_authorization": <DSSE execution authorization>}` with `max_uses: 1`, `environment: assurance-*`, `executables` pinning `sh`, and the
+  runtime policy above, (4) serve consume/status/complete for it. Until skgate does, no production deployment of this adapter exists; the tests
+  use `internal/testkit.Gate`, a loopback stand-in that is not shipped.
