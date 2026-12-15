@@ -102,7 +102,7 @@ Consumer rules (`record.OpenVerified` implements them for Go consumers):
 3. Map to the skil `evaluation` check: `executed_all_required && coverage_sufficient && passed` -> `executed`; `executed_all_required=false` or
    insufficient coverage -> `skipped` (incomplete); complete but `passed=false` -> `failed`. Never `executed` otherwise.
 4. Keep `record_digest`, `spec_digest`, `authorization_id`, `runner_digest`, `isolation_backend` and `isolation_bridge` in the check detail; reject the
-   bridge `skrun-production-envelope` if the deployment requires native evaluation mode.
+   any record whose bridge is not `skrun-evaluation-mode` (skil `--require-native-evaluation` makes this explicit; the skeval verifier refuses non-native records by default).
 5. skil's existing `eval-result-v1` is a different, skil-internal shape (its runtime adapter, `runs[]/trace`); skeval does not forge it. skil needs
    a small adapter that reads the Verified Evaluation (it is a separate signed input, not a rewrite of eval-result).
 
@@ -110,10 +110,9 @@ Consumer rules (`record.OpenVerified` implements them for Go consumers):
 
 `scripts/supplychain-test.sh` (needs `SKIL_SRC`, `SKRUN_SRC`, `SKGATE_SRC` source trees and docker) builds the real skil, skrun and skgate inside a Linux
 container and runs `e2e/supplychain_test.go` and `e2e/supplychain_negative_test.go`: real skill package, real run in skrun's bubblewrap sandbox with the
-execution authorization issued by the real skgate in assurance mode, the independent verifier, `skil evidence emit --verified-evaluation` (complete=true),
+native `skrun exec --evaluation` (twin Evaluation Authorizations), the independent verifier, `skil evidence emit --verified-evaluation` (complete=true),
 `skgate serve --production` with `require_complete` and `require_evaluation` (ALLOW) and `skrun exec --production --package`; negative paths: failed,
-incomplete, foreign signer, wrong digest, replayed authorizations and tampered records. `skeval run --issuer-token-file` lets the Issuer use its own
-(evaluation-issuer) token next to the gate's runner token.
+incomplete, foreign signer, wrong digest, replayed authorizations and tampered records. The evaluation itself runs in skrun's native evaluation mode; no gate is involved.
 
 ## 7. Running the real tests
 
@@ -135,7 +134,7 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
   "Unknown option --rlimit-as"): ANY policy with `resource_limits` makes every Linux run fail. skeval therefore sets no `resource_limits` and
   applies `ulimit -v` in the beacon wrapper (dash has no `ulimit -u`: the process count is bounded by the timeout, the pid namespace that dies with the sandbox, and the host cgroup, not by a per-case `max_pids`); skrun should apply limits itself (prlimit/cgroups).
 * skrun's Seatbelt backend aborts ("signal: abort trap") on this macOS host (Darwin 25.3), so there is no macOS isolation; real tests run on Linux.
-* `skrun exec --production` now requires a live gate (consume/status/complete) and an execution authorization. skeval's production adapter
+* (resolved: skeval now uses skrun's native `exec --evaluation`; the following describes the removed bridge) `skrun exec --production` now requires a live gate (consume/status/complete) and an execution authorization. skeval's production adapter
   therefore takes an `Issuer` (the assurance gate) and holds no minting key; the tests use `testkit.Gate`, a loopback stand-in. A native
   `skrun exec --evaluation` mode (docs/EVALUATION_AUTHORIZATION.md section 7) removes the ALLOW-shaped bridge.
 * skrun cannot offer a runner-owned stub model endpoint inside a network-less sandbox; model data is delivered as files.

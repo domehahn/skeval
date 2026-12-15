@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,7 +170,8 @@ func TestReplayedAuthorizationsAreRefused(t *testing.T) {
 	s := testkit.BaselineSpec("spec-author")
 
 	// 1. skeval's Evaluation Authorization: a second run with the same one (same replay ledger) is refused before anything runs
-	auth := testkit.MintAuth(t, c.k, pkg, s, testkit.AuthOpts{})
+	_ = s
+	auth, _ := c.issueEA(pkg)
 	replay := t.TempDir()
 	if _, err := c.evaluate(pkg, &auth, c.tl.skrun, replay); err != nil {
 		t.Fatal(err)
@@ -177,32 +180,40 @@ func TestReplayedAuthorizationsAreRefused(t *testing.T) {
 		t.Fatalf("a replayed Evaluation Authorization: %v", err)
 	}
 
-	// 2. skgate's evaluation authorization: consumed once by skrun, a second attempt is refused by skgate (from the same or another process)
-	code, raw := c.post("/api/v1/evaluation-authorizations", issuerTok, map[string]any{"RunID": "replay-run", "ArtifactDigest": pkg.TreeDigest, "PackageDigest": pkg.PackageDigest,
-		"Command": c.sh.path, "WorkspaceWrite": false, "TimeoutSeconds": 20, "MaxOutputBytes": 4096})
-	if code != 200 {
-		t.Fatalf("issue: %d %s", code, raw)
+	// 2. skrun's own ledger: the twin authorization pays for max_executions executions; the same attempt, and the (max+1)th execution, run nothing
+	twin := c.twins[auth.Payload]
+	twinFile := filepath.Join(c.dir, "twin.json")
+	tb, _ := json.Marshal(twin)
+	_ = os.WriteFile(twinFile, tb, 0o600)
+	keyFile := filepath.Join(c.dir, "authorizer.pub")
+	_ = os.WriteFile(keyFile, []byte(hex.EncodeToString(c.k.Authorizer.Public().(ed25519.PublicKey))), 0o600)
+	rkey := filepath.Join(c.dir, "receipt-eval.key")
+	_ = os.WriteFile(rkey, []byte(hex.EncodeToString(c.k.Receipt)), 0o600)
+	skrunLedger := t.TempDir()
+	execEval := func(attempt string) (string, error) {
+		ws := t.TempDir()
+		return c.try(c.tl.skrun, "exec", "--evaluation", "--evaluation-authorization", twinFile, "--evaluation-key-file", keyFile, "--evaluation-replay-dir", skrunLedger,
+			"--runner-key-id", dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey)), "--environment", testkit.Environment, "--attempt-id", attempt,
+			"--artifact-dir", pkg.TreeDir, "--workspace", ws, "--receipt", filepath.Join(ws, "..", attempt+".json"), "--sign-key-file", rkey, "--capture-output",
+			"--", c.sh.path, "-c", "echo ran")
 	}
-	var issued struct {
-		ID string `json:"authorization_id"`
+	if out, err := execEval("attempt-one"); err != nil {
+		t.Fatalf("first execution: %v %s", err, out)
 	}
-	_ = json.Unmarshal(raw, &issued)
-	consume := func(attempt string) int {
-		code, _ := c.post("/api/v1/execution-authorizations/"+issued.ID+"/consume", runnerTok, map[string]any{"run_id": "replay-run", "attempt_id": attempt,
-			"artifact_digest": pkg.PackageDigest, "environment": testkit.Environment})
-		return code
+	if out, err := execEval("attempt-one"); err == nil || !strings.Contains(out, "already used") {
+		t.Fatalf("the same attempt ran twice: %v %s", err, out)
 	}
-	if got := consume("attempt-0000000000000001"); got != 200 {
-		t.Fatalf("first consume: %d", got)
+	for i := 2; i <= 64; i++ {
+		if out, err := execEval(fmt.Sprintf("attempt-%d", i)); err != nil {
+			t.Fatalf("execution %d: %v %s", i, err, out)
+		}
 	}
-	if got := consume("attempt-0000000000000002"); got != 409 {
-		t.Fatalf("a replayed evaluation authorization was consumed again: %d", got)
+	if out, err := execEval("attempt-65"); err == nil || !strings.Contains(out, "already used") {
+		t.Fatalf("the 65th execution of a 64-execution authorization ran: %v %s", err, out)
 	}
 
-	// 3. real skrun: the evaluation authorization of skgate is refused outright in the production environment, and a spent one runs nothing
-	authFile := filepath.Join(c.dir, "evalauth.json")
-	_ = os.WriteFile(authFile, raw, 0o600)
-	if out, err := c.runSkrunProduction(pkg, "replay-run", authFile); err == nil || !strings.Contains(out, "environment") {
+	// 3. real skrun: an Evaluation Authorization is refused outright by `exec --production`
+	if out, err := c.runSkrunProduction(pkg, "replay-run", twinFile); err == nil || !strings.Contains(out, "refus") && !strings.Contains(out, "payloadType") && !strings.Contains(out, "signed") {
 		t.Fatalf("skrun --production accepted an evaluation authorization: %v %s", err, out)
 	}
 }
@@ -286,4 +297,42 @@ func TestTamperedRecordsAreRefused(t *testing.T) {
 func verifyOnly(c *chain, env dsse.Envelope, s *spec.Spec, pkg *testkit.Package) (*verifier.Result, error) {
 	return verifier.Verify(verifier.Input{Envelope: env, Spec: s, Trust: c.k.Roots(c.t), Policy: verifier.DefaultPolicy(testkit.Environment), ArtifactDir: pkg.TreeDir,
 		VerifierKey: c.k.Verifier, Now: time.Now()})
+}
+
+// The real skgate issuer refuses what the assurance policy does not allow (all of it before any sandbox exists).
+func TestSkgateRefusesToIssueOutsideThePolicy(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("honest", "")
+	s := testkit.BaselineSpec("spec-author")
+	specD, _ := s.Digest()
+	suiteD, _ := s.SuitesDigest()
+	req := func(mut func(map[string]any)) int {
+		m := map[string]any{"run_id": "r-" + strings.ReplaceAll(t.Name(), "/", "-") + fmt.Sprint(len(c.twins)), "task_id": "task-1", "artifact_digest": pkg.TreeDigest, "package_digest": pkg.PackageDigest,
+			"spec_digest": specD, "suite_digest": suiteD, "runner_key_id": dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey)), "artifact_author": "jwt:a", "spec_author": "jwt:b", "workspace_write": true}
+		mut(m)
+		code, _ := c.post("/api/v1/evaluation-authorizations", issuerTok, m)
+		return code
+	}
+	if code := req(func(m map[string]any) {}); code != 200 {
+		t.Fatalf("control: %d", code)
+	}
+	for name, mut := range map[string]func(map[string]any){
+		"unpinned specification": func(m map[string]any) {
+			m["spec_digest"] = "sha256:" + strings.Repeat("9", 64)
+			m["run_id"] = "r-unpinned"
+		},
+		"unknown runner key": func(m map[string]any) {
+			m["runner_key_id"] = "sha256:" + strings.Repeat("8", 64)
+			m["run_id"] = "r-runner"
+		},
+		"author is spec author": func(m map[string]any) { m["spec_author"] = "jwt:a"; m["run_id"] = "r-authors" },
+	} {
+		if code := req(mut); code != 403 {
+			t.Errorf("%s: skgate answered %d, want 403", name, code)
+		}
+	}
+	// the production authorizer role cannot issue them
+	if code, _ := c.post("/api/v1/evaluation-authorizations", authzTok, map[string]any{}); code != 403 {
+		t.Errorf("the production authorizer reached the evaluation issuer: %d", code)
+	}
 }

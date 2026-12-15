@@ -13,8 +13,8 @@ package e2e
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -45,8 +45,8 @@ import (
 const (
 	adminTok  = "admin-token-supplychain-0123456789"
 	runnerTok = "runner-token-supplychain-0123456789"
-	authzTok  = "authorizer-token-supplychain-0123456789"
 	issuerTok = "eval-issuer-token-supplychain-0123456789"
+	authzTok  = "authorizer-token-supplychain-0123456789"
 
 	// the contract of the skill (skil.yaml): no file reads declared, so skil's verdict for this honest script is CLEAR
 	skilContract = `version: 1
@@ -102,6 +102,7 @@ type chain struct {
 	sh       pin
 
 	authFile, receiptFile string
+	twins                 map[string]dsse.Envelope // runner authorization payload -> its skrun-audience twin (both issued by the real skgate)
 }
 
 type tools struct{ skil, skrun, skgate string }
@@ -179,7 +180,7 @@ func fileSHA(t *testing.T, p string) string {
 // setup builds keys and starts a REAL skgate in production mode with the assurance policy of the platform.
 func setup(t *testing.T) *chain {
 	tl := need(t)
-	c := &chain{t: t, tl: tl, dir: t.TempDir(), k: testkit.NewKeys()}
+	c := &chain{t: t, tl: tl, dir: t.TempDir(), k: testkit.NewKeys(), twins: map[string]dsse.Envelope{}}
 	c.author, c.evidence = c.skilKey("author"), c.skilKey("evidence")
 
 	sh, err := exec.LookPath("sh")
@@ -194,6 +195,14 @@ func setup(t *testing.T) *chain {
 	decKey, decPub := filepath.Join(c.dir, "decision.key"), filepath.Join(c.dir, "decision.pub")
 	c.must(tl.skgate, "keygen", "--out", decKey, "--pub-out", decPub)
 
+	// skgate signs the Evaluation Authorizations with the evaluation-authorizer key the skeval trust roots know (testkit's Authorizer key)
+	evalKeyFile := filepath.Join(c.dir, "evaluation-authorizer.key")
+	if err := os.WriteFile(evalKeyFile, []byte(hex.EncodeToString(c.k.Authorizer)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline := testkit.BaselineSpec("spec-author")
+	specD, _ := baseline.Digest()
+	suiteD, _ := baseline.SuitesDigest()
 	evPub, _ := base64.StdEncoding.DecodeString(c.evidence.pub)
 	vPub := c.k.Verifier.Public().(ed25519.PublicKey)
 	pol := map[string]any{
@@ -209,8 +218,9 @@ func setup(t *testing.T) *chain {
 		"runtime": map[string]any{"allowed_commands": []string{c.sh.name}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false,
 			"timeout_seconds": 20, "max_output_bytes": 1 << 20, "require_executable_pins": true,
 			"executables": map[string]any{c.sh.name: map[string]string{"path": c.sh.path, "sha256": c.sh.sha}}},
-		"evaluation": map[string]any{"environment": testkit.Environment, "max_timeout_seconds": 60, "max_output_bytes": 1 << 20, "allow_workspace_write": true,
-			"executables": map[string]any{c.sh.name: map[string]string{"path": c.sh.path, "sha256": c.sh.sha}}},
+		"evaluation": map[string]any{"environment": testkit.Environment, "pinned_specs": []map[string]string{{"spec_digest": specD, "suite_digest": suiteD}},
+			"runner_keys": []string{dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey))}, "allow_workspace_write": true,
+			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 1024, "max_pids": 256, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 64}},
 	}
 	pb, _ := json.MarshalIndent(pol, "", "  ")
 	polFile := filepath.Join(c.dir, "policy.json")
@@ -218,7 +228,7 @@ func setup(t *testing.T) *chain {
 		t.Fatal(err)
 	}
 	addr := freeAddr(t)
-	cmd := exec.Command(tl.skgate, "serve", "--production", "--policy", polFile, "--decision-key-file", decKey, "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data"))
+	cmd := exec.Command(tl.skgate, "serve", "--production", "--policy", polFile, "--decision-key-file", decKey, "--evaluation-authorizer-key-file", evalKeyFile, "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data"))
 	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+adminTok, "SKGATE_RUNNER_TOKEN="+runnerTok, "SKGATE_AUTHORIZER_TOKEN="+authzTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+issuerTok)
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
@@ -311,29 +321,6 @@ func sortStrings(s []string) {
 	}
 }
 
-// gateIssuer is skeval's `--issuer-url` client (sandbox.Issuer) against the REAL skgate evaluation issuer, with the evaluation-issuer token.
-type gateIssuer struct{ url, token string }
-
-func (g gateIssuer) Issue(ctx context.Context, r sandbox.IssueRequest) ([]byte, error) {
-	body, _ := json.Marshal(r)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.url+"/api/v1/evaluation-authorizations", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+g.token)
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("issuer status %d: %s", resp.StatusCode, b)
-	}
-	return b, nil
-}
-
 type evaluated struct {
 	pkg   *testkit.Package
 	rec   *record.Record
@@ -342,24 +329,24 @@ type evaluated struct {
 	veRaw []byte // the signed Verified Evaluation (DSSE json)
 }
 
-// evaluate runs the real skeval runner against the real skgate issuer and skrun, then the independent verifier.
+// evaluate runs the real skeval runner in skrun's NATIVE evaluation mode (`skrun exec --evaluation`, two twin Evaluation Authorizations), then the
+// independent verifier. There is no gate and no execution authorization on this path.
 func (c *chain) evaluate(pkg *testkit.Package, auth *dsse.Envelope, skrunBin string, replayDir string) (*evaluated, error) {
 	t := c.t
 	s := testkit.BaselineSpec("spec-author")
 	if auth == nil {
-		a := testkit.MintAuth(t, c.k, pkg, s, testkit.AuthOpts{})
+		a, _ := c.issueEA(pkg)
 		auth = &a
 	}
+	twin := c.twins[auth.Payload]
 	if replayDir == "" {
 		replayDir = t.TempDir()
 	}
-	cfg := &runner.Config{
-		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, PackageArchive: pkg.Tgz, Authorization: *auth, Trust: c.k.Roots(t), Environment: testkit.Environment,
-		ReplayDir: replayDir, RunnerKey: c.k.Runner, WorkRoot: t.TempDir(), CanaryRoot: t.TempDir(),
-		Sandbox: &sandbox.Skrun{Bin: skrunBin, Environment: testkit.Environment, Issuer: gateIssuer{c.skgate.url, issuerTok}, GateURL: c.skgate.url, GateToken: runnerTok,
-			KeySetFile: c.skgate.pubFile, ReceiptKey: c.k.Receipt, ControlDir: t.TempDir()},
-	}
-	rec, env, err := runner.Run(context.Background(), cfg)
+	rec, env, err := testkit.Run(t, testkit.Tools{Skil: c.tl.skil, Skrun: skrunBin}, c.k, pkg, s, *auth, func(cfg *runner.Config) {
+		cfg.PackageArchive = pkg.Tgz
+		cfg.ReplayDir = replayDir
+		cfg.SkrunAuthorization = twin
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -372,6 +359,31 @@ func (c *chain) evaluate(pkg *testkit.Package, auth *dsse.Envelope, skrunBin str
 	ev.res = res
 	ev.veRaw, _ = json.Marshal(res.Envelope)
 	return ev, nil
+}
+
+// issueEA asks the REAL skgate (assurance mode, evaluation-issuer role) for the twin Evaluation Authorizations of one run of the baseline specification.
+func (c *chain) issueEA(pkg *testkit.Package) (dsse.Envelope, dsse.Envelope) {
+	t := c.t
+	s := testkit.BaselineSpec("spec-author")
+	specD, _ := s.Digest()
+	suiteD, _ := s.SuitesDigest()
+	var rb [6]byte
+	_, _ = rand.Read(rb[:])
+	code, raw := c.post("/api/v1/evaluation-authorizations", issuerTok, map[string]any{"run_id": "run-" + hex.EncodeToString(rb[:]), "task_id": "task-1",
+		"artifact_digest": pkg.TreeDigest, "package_digest": pkg.PackageDigest, "spec_digest": specD, "suite_digest": suiteD,
+		"runner_key_id": dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey)), "artifact_author": "jwt:artifact-author", "spec_author": "jwt:spec-author", "workspace_write": true})
+	if code != 200 {
+		t.Fatalf("skgate refused to issue the evaluation authorizations: %d %s", code, raw)
+	}
+	var out struct {
+		Runner dsse.Envelope `json:"runner_authorization"`
+		Skrun  dsse.Envelope `json:"skrun_authorization"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	c.twins[out.Runner.Payload] = out.Skrun
+	return out.Runner, out.Skrun
 }
 
 type emitted struct {
@@ -483,12 +495,12 @@ func TestSupplyChainEndToEnd(t *testing.T) {
 	c := setup(t)
 	pkg := c.pkgFor("honest", "")
 
-	// 1. real evaluation: skeval -> real skgate issuer -> real skrun/bubblewrap
+	// 1. real evaluation: skeval -> real skrun/bubblewrap in native evaluation mode
 	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
 	if err != nil {
 		t.Fatalf("evaluation: %v\nskgate log: %s", err, c.skgate.log.String())
 	}
-	if ev.rec.Isolation.Backend != "linux-bubblewrap" || ev.rec.Isolation.Bridge != sandbox.BridgeProductionEnvelope {
+	if ev.rec.Isolation.Backend != "linux-bubblewrap" || ev.rec.Isolation.Bridge != sandbox.BridgeNative {
 		t.Fatalf("isolation: %+v", ev.rec.Isolation)
 	}
 	for _, tr := range ev.rec.Tests {

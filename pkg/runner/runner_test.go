@@ -150,6 +150,7 @@ func TestEvaluationOfARunnerErrorIsNotAPassAndNotComplete(t *testing.T) {
 type failingSandbox struct{}
 
 func (failingSandbox) Name() string                         { return "failing" }
+func (failingSandbox) Bridge() string                       { return "failing" }
 func (failingSandbox) Paths(j sandbox.Job) (string, string) { return j.ArtifactDir, j.Workspace }
 func (failingSandbox) Run(context.Context, sandbox.Job) (*sandbox.Result, error) {
 	return nil, os.ErrPermission

@@ -1,10 +1,9 @@
 # Evaluation Authorization v1 (trust bootstrap for running an unadmitted artifact)
 
-Status: design plus the skeval side (implemented in `pkg/evalauth`). The skgate side (the Evaluation Issuer: `POST /api/v1/evaluation-authorizations`,
-see skgate `docs/EVALUATION_ISSUER.md`) and the skrun side (`skrun exec --evaluation`, see skrun `docs/EVALUATION_MODE.md`) are implemented in those
-repositories (skgate PR "Evaluation Issuer", skrun PR "exec --evaluation and resource limits"). skeval's sandbox adapter still uses the documented
-interim bridge (section 7) against the real skgate Issuer; switching it to the native skrun mode is the remaining step, and
-`e2e/supplychain_test.go` runs the bridge end to end against the real skgate, skil and skrun.
+Status: implemented. skeval (`pkg/evalauth`, runner, verifier) drives skrun ONLY through its native `skrun exec --evaluation` (skrun `docs/EVALUATION_MODE.md`).
+The interim bridge through `skrun exec --production` and a gate-issued, ALLOW-shaped execution authorization is removed from skeval entirely
+(`BridgeProductionEnvelope`, the Issuer interface, the gate flags and `internal/testkit.Gate` are gone) and the verifier refuses any record that did
+not run in native mode (`allow_non_native_evaluation_mode` is for unit tests with a fake sandbox only and is false by default).
 
 ## 1. The bootstrap problem
 
@@ -119,22 +118,14 @@ listed in `docs/EVALUATION_RECORD.md` ("Consumer contract"). Consumers must trea
   EA), emits a receipt with `mode: "evaluation"` and `evaluation_authorization_id` that `exec --production` consumers refuse; additionally
   reports observed file writes, observed denials (not just policy-derived) and per-run resource usage (cpu, peak memory, pids). Receipts are
   signed with the runtime key, whose id the verifier trusts.
-* **Interim bridge (what skeval does today against skrun `main` @ `1bf5ced4`, Decision Contract v1)**: skrun has no evaluation mode, and
-  `skrun exec --production` starts only against a signed skgate **execution authorization** that it consumes at a gate (consume/status/complete,
-  signed answers). skeval's adapter (`pkg/sandbox.Skrun`) therefore asks an **Issuer** (skgate in assurance mode, `--issuer-url`) for ONE
-  execution authorization per case, bound to the tree digest, `run_id`, the single pinned command (`sh`), a runtime policy derived from the EA
-  (no network, no secrets, workspace write only if granted, timeout/output limits, **no `resource_limits`**: skrun's bubblewrap flags for them are
-  broken, see EVALUATION_RECORD.md section 8) and an `assurance-*` environment, and runs `skrun exec --production --environment assurance-x
-  --authorization ... --skgate-url ... --package <archive>`. skeval holds no skgate/decision key and cannot mint anything; the gate that
-  consumes the authorization belongs to the assurance authority. Weaknesses, stated plainly: (a) the object skrun consumes is ALLOW-shaped; it is
-  mitigated only by the `assurance-*` environment name, by an assurance skrun/skgate that never serve `production`, and by the Issuer refusing to
-  issue without a valid, unexpired, single-use EA; (b) skrun's receipt is bound to skgate's authorization, not to the EA (skeval records both and
-  the verifier re-verifies the EA itself); (c) only the pinned `sh` is identity-checked, not the interpreter it execs; (d) no observed
-  writes outside the workspace and no stub endpoint. The record states `isolation.bridge: "skrun-production-envelope"` so a verifier policy can
-  refuse the bridge once native mode exists (`require_native_evaluation_mode`).
-* **Issuer contract (implemented in skgate; the member names below are what skeval's `--issuer-url` client sends)**: `POST <issuer-url>` with `{"RunID","ArtifactDigest","PackageDigest","Command","WorkspaceWrite",
-  "TimeoutSeconds","MaxOutputBytes"}` and `Authorization: Bearer <token>`; the Issuer must (1) hold the matching EA (not part of this request:
-  the assurance deployment correlates it by runner identity/task), (2) refuse when the EA is expired/used/another artifact, (3) answer
-  `{"signed_authorization": <DSSE execution authorization>}` with `max_uses: 1`, `environment: assurance-*`, `executables` pinning `sh`, and the
-  runtime policy above, (4) serve consume/status/complete for it. Until skgate does, no production deployment of this adapter exists; the tests
-  use `internal/testkit.Gate`, a loopback stand-in that is not shipped.
+* **Native mode (what skeval does)**: the assurance authority issues TWO Evaluation Authorizations for one run, signed by the evaluation-authorizer key and
+  identical except for `audience` and `authorization_id`: one of audience `skeval-runner` (the runner verifies and spends it once) and its twin of audience
+  `skrun-evaluation`. skeval's runner verifies both and refuses a twin that differs in task, run, package, issuer or capabilities. For each case the adapter runs
+  `skrun exec --evaluation --evaluation-authorization <twin> --evaluation-key-file <authorizer pub> --evaluation-replay-dir <ledger> --runner-key-id <runner key>
+  --attempt-id <unique> --narrow-*` with the case's limits (never above the grant). skrun verifies the twin itself, spends one use per execution (the twin pays for
+  `capabilities.limits.max_executions` executions; the runner refuses a specification with more cases), forces the evaluation profile and signs a receipt with
+  `mode: "evaluation"`, the authorization id and digest, the attempt id, the started executable (path, sha256), observed workspace writes and resource usage.
+  skeval holds no minting key and talks to no gate. The verifier re-verifies the twin embedded in the record and requires every receipt to be an evaluation
+  receipt bound to it, to name the started executable and to list exactly the workspace writes the runner recorded (two independent observers).
+* **Still open** (not closed by this change): interpreter pinning (only the binary skrun starts, `sh`, is recorded; the interpreter the wrapper execs is not),
+  observed capability denials and a peak process count in the receipt, `network: "stub-only"` (the spec needs none; skrun refuses it).

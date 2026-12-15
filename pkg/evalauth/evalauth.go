@@ -45,6 +45,9 @@ type Limits struct {
 	MaxPIDs        int   `json:"max_pids"`
 	MaxOutputBytes int64 `json:"max_output_bytes"`
 	MaxCPUSeconds  int   `json:"max_cpu_seconds"`
+	// MaxExecutions is the number of sandbox executions (one per case) the authorization pays for; the runner refuses a specification with more cases,
+	// skrun's ledger refuses the (MaxExecutions+1)th execution.
+	MaxExecutions int `json:"max_executions"`
 }
 
 type Capabilities struct {
@@ -214,7 +217,7 @@ func (c *Capabilities) validate() error {
 	}
 	l := c.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||
-		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 {
+		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 || l.MaxExecutions < 1 || l.MaxExecutions > 256 {
 		return errors.New("limits missing or outside the permitted range")
 	}
 	return nil

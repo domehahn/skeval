@@ -61,10 +61,15 @@ type Model struct {
 
 type Isolation struct {
 	Backend     string `json:"backend"`
-	Bridge      string `json:"bridge"` // skrun-production-envelope | skrun-evaluation-mode
+	Bridge      string `json:"bridge"` // skrun-evaluation-mode (native); anything else is refused by the verifier
 	Platform    string `json:"platform"`
 	NetworkMode string `json:"network_mode"`
 	StubModel   string `json:"stub_model_endpoint"` // none | file-delivery
+	// SkrunAuthorization is the Evaluation Authorization of audience skrun-evaluation that skrun consumed for this run (native mode); every receipt
+	// must name its id and digest.
+	SkrunAuthorizationID     string        `json:"skrun_authorization_id,omitempty"`
+	SkrunAuthorizationDigest string        `json:"skrun_authorization_digest,omitempty"`
+	SkrunAuthorization       dsse.Envelope `json:"skrun_authorization,omitempty"`
 }
 
 type Authorization struct {

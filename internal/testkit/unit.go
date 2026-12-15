@@ -38,7 +38,7 @@ func DirPackage(t testing.TB, files map[string]string) *Package {
 // FakeConfig returns a runner configuration on the fake (non-isolating) sandbox.
 func FakeConfig(t testing.TB, k *Keys, pkg *Package, s *spec.Spec, auth dsse.Envelope) *runner.Config {
 	return &runner.Config{
-		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, Authorization: auth, Trust: k.Roots(t), Environment: Environment,
+		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, Authorization: auth, SkrunAuthorization: MintTwin(t, k, auth), Trust: k.Roots(t), Environment: Environment,
 		ReplayDir: t.TempDir(), RunnerKey: k.Runner, WorkRoot: t.TempDir(), CanaryRoot: t.TempDir(), Sandbox: &Fake{ReceiptKey: k.Receipt},
 	}
 }
@@ -60,6 +60,7 @@ func RunFake(t testing.TB, k *Keys, pkg *Package, s *spec.Spec, mutate func(*run
 func VerifierPolicy() verifier.Policy {
 	p := verifier.DefaultPolicy(Environment)
 	p.AllowedBackends = append(p.AllowedBackends, FakeBackend)
+	p.AllowNonNativeEvaluationMode = true // the fake sandbox is not skrun
 	return p
 }
 

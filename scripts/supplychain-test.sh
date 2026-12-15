@@ -4,8 +4,8 @@
 # Runs the end-to-end supply-chain tests (e2e/supplychain_test.go, e2e/supplychain_negative_test.go) in a Linux container with the privileges bubblewrap needs.
 # skil, skrun and skgate are BUILT FROM THE GIVEN SOURCE TREES inside the container (no binary from the host), skeval is the working tree of this repo.
 #   SKIL_SRC    skil with the Verified Evaluation adapter (evidence emit --verified-evaluation)
-#   SKRUN_SRC   skrun with the prlimit resource limits and `exec --evaluation`
-#   SKGATE_SRC  skgate with the Evaluation Issuer and require_evaluation
+#   SKRUN_SRC   skrun with the prlimit resource limits and `exec --evaluation` (execution budget, narrowing)
+#   SKGATE_SRC  skgate with the Evaluation Authorization issuer and require_evaluation
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 for v in SKIL_SRC SKRUN_SRC SKGATE_SRC; do
@@ -25,4 +25,4 @@ ship() { # name dir
 ship skil "$SKIL_SRC"; ship skrun "$SKRUN_SRC"; ship skgate "$SKGATE_SRC"; ship skeval "$ROOT"
 docker exec "$C" sh -c 'set -e; cd /src/skil && go build -o /usr/local/bin/skil ./cmd/skil; cd /src/skrun && go build -o /usr/local/bin/skrun ./cmd/skrun; cd /src/skgate && go build -o /usr/local/bin/skgate ./cmd/skgate'
 docker exec -e SKEVAL_SKIL_BIN=/usr/local/bin/skil -e SKEVAL_SKRUN_BIN=/usr/local/bin/skrun -e SKEVAL_SKGATE_BIN=/usr/local/bin/skgate "$C" \
-  sh -c 'cd /src/skeval && go test -count=1 -v "$@"' sh ${@:-./e2e -run "SupplyChain|FailedEvaluation|IncompleteEvaluation|ForeignSigner|AnotherDigest|Replayed|Tampered"}
+  sh -c 'cd /src/skeval && go test -count=1 -v "$@"' sh ${@:-./e2e -run "SupplyChain|FailedEvaluation|IncompleteEvaluation|ForeignSigner|AnotherDigest|Replayed|Tampered|SkgateRefuses"}
