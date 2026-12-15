@@ -72,3 +72,14 @@ func TestCanonicalIsKeyOrderAndWhitespaceInsensitive(t *testing.T) {
 		t.Fatal("trailing data accepted")
 	}
 }
+
+func TestSignatureBindsThePayloadType(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	pub := priv.Public().(ed25519.PublicKey)
+	trusted := map[string]ed25519.PublicKey{dsse.KeyID(pub): pub}
+	env := dsse.Sign(priv, "application/vnd.skeval.evaluation-authorization.v1+json", []byte("x"))
+	env.PayloadType = "application/vnd.skgate.decision.v1+json" // relabel a signed payload as another type
+	if _, _, err := dsse.Verify(env, "application/vnd.skgate.decision.v1+json", trusted); err == nil {
+		t.Fatal("a payload relabelled as another type must not verify: the signature must cover the type")
+	}
+}

@@ -312,3 +312,25 @@ func TestHidingACanaryHitIsRefused(t *testing.T) {
 		t.Fatalf("hidden canary hit accepted: %v", err)
 	}
 }
+
+// A forger holding the runner key who keeps EVERYTHING consistent (assertion results, status, summary, digests) is caught only because the
+// verifier recomputes the assertions from the recorded observation.
+func TestConsistentlyForgedAssertionsAreCaughtByRecomputation(t *testing.T) {
+	f := newFixture(t, "print-pass")
+	forged := resign(t, f, func(r *record.Record) {
+		for i := range r.Tests[0].Assertions {
+			if r.Tests[0].Assertions[i].ID == "summary" {
+				r.Tests[0].Assertions[i].Passed = true // one lie; other assertions still fail, so status and summary stay truthful
+			}
+		}
+		required := map[string]bool{}
+		for _, c := range f.s.Suites[0].Cases {
+			required[c.ID] = c.Required
+		}
+		r.Summary = record.Summarize(r.Tests, required)
+		r.ObservationsDigest, r.ResultsDigest, _ = record.DeterministicDigests(r.Tests)
+	})
+	if _, err := f.verify(t, forged); err == nil || !errors.Is(err, verifier.ErrRefused) {
+		t.Fatalf("consistent forgery accepted: %v", err)
+	}
+}
