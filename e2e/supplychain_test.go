@@ -207,11 +207,8 @@ func setup(t *testing.T) *chain {
 	vPub := c.k.Verifier.Public().(ed25519.PublicKey)
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "supplychain", "environments": []string{"production"},
-		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": true, "require_tree_digest": true, "require_evaluation": true},
-		"signatures": map[string]any{"required": false, "trusted_identities": []string{}, "trusted_keys": []map[string]string{
-			{"id": c.evidence.id, "algorithm": "ed25519", "purpose": "evidence-provider", "public_key_pem": pemOf(evPub)},
-			{"id": dsse.KeyID(vPub), "algorithm": "ed25519", "purpose": "evaluation-verifier", "public_key_pem": pemOf(vPub)},
-		}},
+		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": true, "require_tree_digest": true, "require_evaluation": true},
+		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{"filesystem_write"}},
 		"provenance":   map[string]any{"required": false},
 		"risk":         map[string]any{"maximum": "medium"},
@@ -222,13 +219,17 @@ func setup(t *testing.T) *chain {
 			"runner_keys": []string{dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey))}, "allow_workspace_write": true,
 			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 1024, "max_pids": 256, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 64}},
 	}
+	trust := writeTrustBundle(t, c.dir, []map[string]any{
+		{"id": c.evidence.id, "algorithm": "ed25519", "purpose": "evidence-provider", "public_key_pem": pemOf(evPub)},
+		{"id": dsse.KeyID(vPub), "algorithm": "ed25519", "purpose": "evaluation-verifier", "public_key_pem": pemOf(vPub)},
+	}, nil)
 	pb, _ := json.MarshalIndent(pol, "", "  ")
 	polFile := filepath.Join(c.dir, "policy.json")
 	if err := os.WriteFile(polFile, pb, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	addr := freeAddr(t)
-	cmd := exec.Command(tl.skgate, "serve", "--production", "--policy", polFile, "--decision-key-file", decKey, "--evaluation-authorizer-key-file", evalKeyFile, "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data"))
+	cmd := exec.Command(tl.skgate, append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", decKey, "--evaluation-authorizer-key-file", evalKeyFile, "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data")}, trust.args()...)...)
 	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+adminTok, "SKGATE_RUNNER_TOKEN="+runnerTok, "SKGATE_AUTHORIZER_TOKEN="+authzTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+issuerTok)
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
