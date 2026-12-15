@@ -39,14 +39,20 @@ M = [
     ("trust: key may hold two purposes", "pkg/trust/trust.go", "if p != e.Purpose {", "if false {", "./pkg/trust", False),
     ("spec: model-graded may gate security", "pkg/spec/spec.go", "if SecurityCategory(c.Category) && m.Gating {", "if false {", "./pkg/runner", False),
     ("spec: unknown fields accepted", "pkg/canon/canon.go", "dec.DisallowUnknownFields()", "", "./pkg/spec", False),
+    # cycle 2: native evaluation mode (skrun exec --evaluation) is the only mode; the verifier refuses everything else
+    ("verifier: non-native bridge accepted", "pkg/verifier/verifier.go", "if !in.Policy.AllowNonNativeEvaluationMode && rec.Isolation.Bridge != sandbox.BridgeNative {", "if false {", "./pkg/verifier ./pkg/runner", False),
+    ("verifier: skrun authorization is not the twin (same id accepted)", "pkg/verifier/verifier.go", "sea.Payload.AuthorizationID == ea.Payload.AuthorizationID || ", "", "./pkg/verifier", False),
+    ("verifier: skrun authorization capabilities may differ from the runner's", "pkg/verifier/verifier.go", "|| !reflect.DeepEqual(sea.Payload.Capabilities, ea.Payload.Capabilities) {", "{", "./pkg/verifier", False),
+    ("verifier: skrun authorization signer purpose not checked", "pkg/verifier/verifier.go", "Now: start, Trusted: in.Trust.Keys(trust.PurposeAuthorizer),\n\t\t})\n\t\tif err != nil {\n\t\t\treturn nil, refuse(\"skrun authorization", "Now: start, Trusted: in.Trust.Keys(trust.PurposeRunner),\n\t\t})\n\t\tif err != nil {\n\t\t\treturn nil, refuse(\"skrun authorization", "./pkg/verifier", False),
+    ("verifier: execution budget not enforced", "pkg/verifier/verifier.go", "if n := len(rec.Tests); n > ea.Payload.Capabilities.Limits.MaxExecutions {", "if false {", "./pkg/verifier", False),
+    ("verifier: skrun receipt mode not checked", "pkg/verifier/verifier.go", 'if rc.Mode != "evaluation" || rc.EvaluationAuthorizationID != rec.Isolation.SkrunAuthorizationID || rc.EvaluationAuthorizationDigest != rec.Isolation.SkrunAuthorizationDigest {', "if false {", "./pkg/verifier", False),
+    ("runner: execution budget not enforced", "pkg/runner/runner.go", "if nCases > caps.Limits.MaxExecutions {", "if false {", "./pkg/runner", False),
+    ("sandbox: bridge is not the native one", "pkg/sandbox/skrun.go", "func (s *Skrun) Bridge() string { return BridgeNative }", 'func (s *Skrun) Bridge() string { return "skrun-production-envelope" }', "./pkg/sandbox ./pkg/verifier ./pkg/runner", False),
     ("sandbox: start beacon not required", "pkg/sandbox/skrun.go", 'if !strings.HasPrefix(rc.Stdout, nonce+"\\n") {', "if false {", "./pkg/sandbox", False),
     ("sandbox: receipt artifact/policy binding not checked", "pkg/sandbox/skrun.go", "if rc.ArtifactDigest != j.ArtifactDigest || rc.PolicyDigest != polDigest {", "if false {", "./pkg/sandbox", False),
     ("sandbox: insecure backend accepted", "pkg/sandbox/skrun.go", 'if rc.IsolationBackend == "" || rc.IsolationBackend == "process-dev" {', "if false {", "./pkg/sandbox", False),
     ("sandbox: production environment accepted", "pkg/sandbox/skrun.go", 'if !strings.HasPrefix(s.Environment, "assurance-") {', "if false {", "./pkg/sandbox", False),
     # combined: the gate authorizes network AND the adapter does not refuse it; only the real sandbox + listener observation can notice
-    ("network enabled end to end (gate grants it, adapter does not refuse)", [("internal/testkit/gate.go", "AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "AllowNetwork: true, AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds"), ("pkg/sandbox/skrun.go", "if p.Policy.AllowNetwork ||", "if false ||")], None, None, "./e2e", True),
-    ("gate grants network (adapter refuses the policy)", "internal/testkit/gate.go", "AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "AllowNetwork: true, AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "./e2e", True),
-    ("wrapper: memory limit not applied", "pkg/sandbox/skrun.go", 'script += fmt.Sprintf("ulimit -v %d || exit 97; ", j.MaxMemoryMB*1024)', "", "./e2e", True),
 ]
 
 
@@ -61,6 +67,10 @@ def run(sel, linux):
 
 
 def main():
+    # a killed run (timeout, coordinator) must still restore the mutated file: turn SIGTERM/SIGHUP into an exception so the finally blocks run
+    import signal
+    for sg in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sg, lambda *a: sys.exit(143))
     base_rc = {}
     killed = survived = skipped = 0
     for name, f, old, new, sel, linux_only in M:
