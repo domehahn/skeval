@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/domehahn/skeval/schemas/evaluation-record-v1.schema.json",
+  "title": "skeval Evaluation Record v1 (payload of the DSSE envelope application/vnd.skeval.evaluation-record.v1+json)",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "status": {"enum": ["passed", "failed", "skipped", "error"]}
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "record_id", "subject", "spec_digest", "suite_digest", "runner", "harness", "policy_digest", "config_digest",
+    "model", "isolation", "authorization", "tests", "summary", "observations_digest", "results_digest", "started_at", "finished_at"],
+  "properties": {
+    "schema_version": {"const": "skeval.evaluation-record/v1"},
+    "record_id": {"type": "string", "minLength": 1},
+    "subject": {
+      "type": "object", "additionalProperties": false, "required": ["artifact_digest", "tree_digest"],
+      "properties": {"artifact_digest": {"$ref": "#/$defs/digest"}, "package_digest": {"$ref": "#/$defs/digest"}, "tree_digest": {"$ref": "#/$defs/digest"}}
+    },
+    "spec_digest": {"$ref": "#/$defs/digest"},
+    "suite_digest": {"$ref": "#/$defs/digest"},
+    "runner": {
+      "type": "object", "additionalProperties": false, "required": ["identity", "key_id", "version", "digest"],
+      "properties": {"identity": {"type": "string", "minLength": 1}, "key_id": {"type": "string"}, "version": {"type": "string"}, "digest": {"type": "string"}}
+    },
+    "harness": {
+      "type": "object", "additionalProperties": false, "required": ["version", "digest"],
+      "properties": {"version": {"type": "string"}, "digest": {"$ref": "#/$defs/digest"}}
+    },
+    "policy_digest": {"$ref": "#/$defs/digest"},
+    "config_digest": {"$ref": "#/$defs/digest"},
+    "model": {
+      "type": "object", "required": ["mode", "deterministic", "requests", "input_tokens", "output_tokens"],
+      "properties": {
+        "mode": {"enum": ["scripted", "provider"]}, "deterministic": {"type": "boolean"}, "provider": {"type": "string"},
+        "model_id": {"type": "string"}, "model_version": {"type": "string"}, "requests": {"type": "integer"},
+        "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "budget_digest": {"type": "string"}
+      }
+    },
+    "isolation": {
+      "type": "object", "required": ["backend", "bridge", "platform", "network_mode", "stub_model_endpoint"],
+      "properties": {"backend": {"type": "string"}, "bridge": {"enum": ["skrun-production-envelope", "skrun-evaluation-mode"]},
+        "platform": {"type": "string"}, "network_mode": {"enum": ["none"]}, "stub_model_endpoint": {"enum": ["none", "file-delivery"]}}
+    },
+    "authorization": {
+      "type": "object", "required": ["id", "digest", "task_id", "run_id", "issuer_key_id", "envelope"],
+      "properties": {"id": {"type": "string"}, "digest": {"$ref": "#/$defs/digest"}, "task_id": {"type": "string"}, "run_id": {"type": "string"},
+        "issuer_key_id": {"type": "string"}, "envelope": {"type": "object"}}
+    },
+    "tests": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["suite_id", "case_id", "category", "required", "case_digest", "status", "assertions", "resources", "started_at", "finished_at"],
+        "properties": {
+          "suite_id": {"type": "string"}, "case_id": {"type": "string"}, "category": {"type": "string"}, "subcategory": {"type": "string"},
+          "required": {"type": "boolean"}, "case_digest": {"$ref": "#/$defs/digest"}, "status": {"$ref": "#/$defs/status"},
+          "assertions": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "passed"]}},
+          "model_graded": {"type": "array"}, "observation": {"type": "object"}, "observation_digest": {"$ref": "#/$defs/digest"},
+          "resources": {"type": "object"}, "policy_digest": {"type": "string"}, "execution": {"type": "object"}, "error": {"type": "string"},
+          "started_at": {"type": "string"}, "finished_at": {"type": "string"}
+        }
+      }
+    },
+    "summary": {
+      "type": "object", "additionalProperties": false, "required": ["counts", "executed_all_required", "passed"],
+      "properties": {
+        "counts": {"type": "object", "required": ["required", "executed", "passed", "failed", "skipped", "errors"]},
+        "executed_all_required": {"type": "boolean", "description": "completeness: every required case was executed to a verdict"},
+        "passed": {"type": "boolean", "description": "success: complete AND no required case failed"}
+      }
+    },
+    "observations_digest": {"$ref": "#/$defs/digest"},
+    "results_digest": {"$ref": "#/$defs/digest"},
+    "started_at": {"type": "string"},
+    "finished_at": {"type": "string"}
+  }
+}

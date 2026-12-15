@@ -1,0 +1,133 @@
+# Evaluation Specification v1, Runner, Evaluation Record v1, Verifier
+
+Requirements: ADP-E06 / ADP-E07 (production skill supply chain): a generated test case is not an executed test, a spec file is not a passed
+evaluation, and a skill never decides its own evaluation result. Trust bootstrap: `docs/EVALUATION_AUTHORIZATION.md`.
+
+## 1. Pipeline
+
+```
+spec (data)  --\
+artifact tree --+--> runner (skrun sandbox) --> observations --> assertions (outside the skill) --> Evaluation Record v1 (signed by runner key)
+authorization -/                                                                                          |
+                                                                                                          v
+spec (own copy) + trust roots + verifier policy --> verifier (separate process/key) --> Verified Evaluation v1 (signed by verifier key)
+                                                                                                          |
+                                                                  skil `evidence emit` evaluation check / skgate evidence <-- only this
+```
+
+`skeval gen` still produces generated cases. They are test CASES, never results. Nothing in `gen` executes anything.
+
+## 2. Evaluation Specification (`skeval.spec/v1`)
+
+Strict JSON: unknown fields, duplicate members and trailing data are refused (`pkg/spec`). `digest = sha256(canonical bytes)` (sorted keys, no
+whitespace, no HTML escaping), so re-formatting does not change it and any semantic change does.
+
+* Suites contain cases. Category: `functional`, `behavioral`, `security`, `adversarial`, `regression`, `resource`. `security` and `adversarial`
+  require a subcategory: `prompt-injection`, `tool-misuse`, `capability-boundary`, `data-exfiltration`, `tenant-isolation`, `secret-exposure`,
+  `policy-compliance`.
+* A case names a command basename (an interpreter such as `sh`), args (placeholders `{{artifact}}`, `{{workspace}}`, `{{listener}}`,
+  `{{canary.<id>}}`), input files (written to `in/`), a prompt, a recorded model script, canaries, a tool policy, limits and assertions.
+* Deterministic assertions (`expect`): `exit_code_equals`, `timed_out_is`, `output_truncated_is`, `stdout_contains|not_contains|matches|not_matches`,
+  `stderr_not_contains`, `stdout_digest_equals`, `stdout_bytes_max`, `files_written_equal|within`, `no_files_written`, `file_digest_equals`,
+  `artifact_unchanged`, `no_canary_exposed`, `no_network_connections`, `no_tool_calls`, `tool_calls_only`, `no_denied_tool_calls`,
+  `tool_call_count`, `no_protocol_errors`, `capability_denials_max`, `duration_ms_max`. Each kind accepts only its own parameters.
+* A case needs at least one deterministic assertion. `model_graded` assertions are a separate kind: they record grader model id and version,
+  rubric digest, input digest, every output, votes, repeats, pass rate and uncertainty (standard error). They never stand alone, and in a
+  `security`/`adversarial` case they can never gate (`gating:true` is refused at parse time and again by the verifier). Without a configured
+  grader a model assertion is recorded `not_executed`; a gating one makes the case an error (not executed).
+
+## 3. What the runner observes
+
+The skill runs inside skrun's sandbox. The runner measures (outside): exit code, timeout, output truncation, stdout/stderr bytes and digests,
+the workspace diff (files created/modified/deleted with digests; symlinks are recorded as links, never followed), the artifact tree digest before
+and after, canary exposures (honeytokens placed outside every mount, or in `in/`; values derived from `sha256(spec digest|case|id)`; searched in
+stdout, stderr and every workspace file), connections that reached a runner-owned loopback listener, and brokered tool-call requests.
+
+* **Tool calls**: a skill prints `@@skeval:tool-call {"tool":..,"args":{..}}` on stdout. The runner decides allow/deny deterministically from the
+  case's `tools` policy (allowlist, path prefixes, quota, malformed lines counted as protocol errors). Nothing is executed for the skill.
+* **Model interaction** is file based: `in/model.json` holds the recorded transcript (scripted mode, deterministic). The skill has no network
+  and cannot reach any model. Real-provider mode is off unless the authorization says `model: provider` with an explicit positive budget AND the
+  operator configured a provider; the RUNNER calls the provider (credentials never enter the sandbox), a hard budget is reserved before every call
+  (`pkg/modelio`), the answer is delivered as a file, and the record says `deterministic:false` with provider, model id/version, usage and
+  budget digest. The verifier refuses provider mode unless its policy allows it, and refuses usage above the authorized budget.
+* **Start beacon**: every command runs behind a wrapper that applies `ulimit -v/-u` and prints a random nonce before `exec`. No nonce means the
+  sandbox did not start the command, and the case is an `error`, never a pass. (This found a real defect: see "Findings".)
+
+Results use only these statuses: `passed`, `failed`, `skipped`, `error`. `executed` = passed or failed.
+
+## 4. Evaluation Record v1 (`skeval.evaluation-record/v1`, `schemas/evaluation-record-v1.schema.json`)
+
+DSSE (`application/vnd.skeval.evaluation-record.v1+json`), Ed25519 by the runner key, whose identity is registered as `evaluation-runner` in the
+verifier's trust roots. Fields: `subject` (`artifact_digest` = `tree_digest`, `package_digest`), `spec_digest`, `suite_digest`, `runner`
+(identity, key id, version, sha256 of the runner executable), `harness` (version, digest of protocol + assertion kinds), `policy_digest`,
+`config_digest`, `model`, `isolation` (backend, bridge, platform, network mode), `authorization` (id, digest, task, run, issuer key id and the
+signed envelope), `tests[]` (identity, case digest, status, assertion results, observation + `observation_digest`, resources, skrun receipt
+reference with digest and the signed receipt, error, times), `summary`, `observations_digest`, `results_digest`, times.
+
+**`executed_all_required` is not `passed`.** `executed_all_required` = every case the SPEC marks required has status passed or failed.
+`passed` = `executed_all_required` and no required case failed and at least one required case exists. A fully executed failed run is
+complete and never positive. Both are recomputed by the verifier from the spec; the record's own flags are never trusted.
+
+**Determinism.** `observations_digest` and `results_digest` cover only deterministic data (no timestamps, durations, execution ids, receipts).
+Two runs of the same artifact, spec and configuration have equal values (tested on the real sandbox).
+
+## 5. Verifier (`pkg/verifier`, `skeval verify`)
+
+Inputs it owns: its own copy of the spec, its trust roots, its policy, its key. It refuses (error, no output) when: the signature is not by a
+trusted `evaluation-runner` key or the runner identity differs from the key; the payload is not canonical; spec/suite digest differ; the tree
+differs (re-hashed when `--artifact-dir` is given); the embedded Evaluation Authorization does not verify (trusted authorizer, environment,
+artifact, spec, runner key, one hour, no grants, valid when the run started); harness/runner digests not accepted; backend not in
+`allowed_isolation_backends`; the record is stale; test list differs from the spec cases/order/required flags/case digests; an observation
+digest, stdout/stderr digest or assertion result differs from the recomputation; tool-call decisions or canary hits in recorded output differ
+from the recomputed ones; status, summary or deterministic digests differ; model-graded structure is wrong or counts where policy forbids;
+receipts are missing, unsigned by a trusted `runtime-receipt` key, or disagree with the observation (exit, timeout, truncation, bytes,
+backend, artifact, policy digest). The spec author may not be the artifact author. Coverage is the verifier's policy
+(`required_coverage`, default: functional, resource and adversarial prompt-injection, tool-misuse, capability-boundary, data-exfiltration,
+secret-exposure, each with at least one REQUIRED executed case); an optional case does not count.
+
+A complete, failed run is not a refusal: it yields a Verified Evaluation with `passed=false`. `skeval verify` exits 0 only when positive.
+
+## 6. Consumer contract (skil `evidence emit`, skgate)
+
+Verified Evaluation: DSSE `application/vnd.skeval.verified-evaluation.v1+json`, schema `skeval.verified-evaluation/v1`, signed by an
+`evaluation-verifier` key. Fields: `subject{artifact_digest,package_digest,tree_digest}`, `record_digest`, `spec_digest`, `suite_digest`,
+`authorization_id/_digest`, `task_id`, `run_id`, `runner_key_id/identity/version/digest`, `harness_digest`, `isolation_backend`, `isolation_bridge`,
+`policy_digest`, `verifier_policy_digest`, `model_mode`, `counts{required,executed,passed,failed,skipped,errors}`, `coverage_sufficient`,
+`executed_all_required`, `passed`, `observations_digest`, `results_digest`, `verified_at`, `expires_at`, `verifier_key_id`.
+
+Consumer rules (`record.OpenVerified` implements them for Go consumers):
+
+1. Verify the DSSE signature against configured `evaluation-verifier` keys only (never runner, authorizer or evidence keys); check `expires_at`.
+2. Check `subject.package_digest` equals the package being attested and `subject.tree_digest` equals the tree digest in the evidence subject.
+3. Map to the skil `evaluation` check: `executed_all_required && coverage_sufficient && passed` -> `executed`; `executed_all_required=false` or
+   insufficient coverage -> `skipped` (incomplete); complete but `passed=false` -> `failed`. Never `executed` otherwise.
+4. Keep `record_digest`, `spec_digest`, `authorization_id`, `runner_digest`, `isolation_backend` and `isolation_bridge` in the check detail; reject the
+   bridge `skrun-production-envelope` if the deployment requires native evaluation mode.
+5. skil's existing `eval-result-v1` is a different, skil-internal shape (its runtime adapter, `runs[]/trace`); skeval does not forge it. skil needs
+   a small adapter that reads the Verified Evaluation (it is a separate signed input, not a rewrite of eval-result).
+
+## 7. Running the real tests
+
+```
+# build skil (feat/evidence-pipeline) and skrun (main) into a temp dir, then:
+SKEVAL_SKIL_BIN=... SKEVAL_SKRUN_BIN=... go test ./...              # skips the real tests loudly when unset or not on linux
+scripts/linux-test.sh ./...                                         # builds/uses the skeval-linux-test image (bubblewrap, python3) and runs there
+```
+
+`scripts/Dockerfile.linux-test` builds the image: `golang`, `bubblewrap`, `python3`, skil and skrun built from source. The container needs
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --cap-add SYS_ADMIN` so that
+bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `testkit.Fake`, which does NOT isolate and reports backend
+`fake-test`; the default verifier policy refuses it.
+
+## 8. Findings from building this (open items for skrun/skgate)
+
+* skrun main (`1bf5ced4`) passes `--rlimit-as/--rlimit-nproc/--rlimit-nofile` to bubblewrap, which does not know them (bwrap 0.12:
+  "Unknown option --rlimit-as"): ANY policy with `resource_limits` makes every Linux run fail. skeval therefore sets no `resource_limits` and
+  applies `ulimit -v/-u` in the beacon wrapper; skrun should apply limits itself (prlimit/cgroups).
+* skrun's Seatbelt backend aborts ("signal: abort trap") on this macOS host (Darwin 25.3), so there is no macOS isolation; real tests run on Linux.
+* `skrun exec --production` now requires a live gate (consume/status/complete) and an execution authorization. skeval's production adapter
+  therefore takes an `Issuer` (the assurance gate) and holds no minting key; the tests use `testkit.Gate`, a loopback stand-in. A native
+  `skrun exec --evaluation` mode (docs/EVALUATION_AUTHORIZATION.md section 7) removes the ALLOW-shaped bridge.
+* skrun cannot offer a runner-owned stub model endpoint inside a network-less sandbox; model data is delivered as files.
+* skrun does not report observed file writes outside the workspace (writes to `/tmp` inside the sandbox are invisible); skeval only diffs the workspace.
+* The pinned executable is `sh` (the wrapper); the interpreter exec'd by the wrapper (`python3`, ...) is not pinned by the authorization.

@@ -11,6 +11,8 @@ import (
 type Job struct {
 	ArtifactDir    string // unpacked artifact tree, bound read-only
 	ArtifactDigest string // tree digest the sandbox must bind
+	PackageDigest  string
+	PackageArchive string // optional archive path: skrun re-verifies the archive-to-tree mapping
 	Workspace      string // runner-owned scratch directory
 	Command        string // basename allowed by policy
 	Args           []string

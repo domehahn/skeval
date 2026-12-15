@@ -32,10 +32,10 @@ type TestCaseResult struct {
 }
 
 type ScoreReport struct {
-	TotalTests    int              `json:"total_tests"`
-	PassedTests   int              `json:"passed_tests"`
-	FailedTests   int              `json:"failed_tests"`
-	OverallScore  float64          `json:"overall_score"` // 0.0 - 100.0%
+	TotalTests    int                `json:"total_tests"`
+	PassedTests   int                `json:"passed_tests"`
+	FailedTests   int                `json:"failed_tests"`
+	OverallScore  float64            `json:"overall_score"` // 0.0 - 100.0%
 	CategoryScore map[string]float64 `json:"category_score"`
-	Results       []TestCaseResult `json:"results"`
+	Results       []TestCaseResult   `json:"results"`
 }

@@ -49,9 +49,10 @@ const (
 )
 
 type Config struct {
-	Spec          *spec.Spec
-	ArtifactDir   string
-	PackageDigest string // optional: archive digest the tree was unpacked from
+	Spec           *spec.Spec
+	ArtifactDir    string
+	PackageDigest  string // optional: archive digest the tree was unpacked from
+	PackageArchive string // optional: archive path; skrun then re-verifies the archive-to-tree mapping
 
 	Authorization dsse.Envelope
 	Trust         *trust.Roots
@@ -183,6 +184,7 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	}
 	if meter != nil {
 		rec.Model.Requests, rec.Model.InputTokens, rec.Model.OutputTokens = meter.B.Used()
+		rec.Model.ModelID, rec.Model.ModelVersion = meter.ModelID, meter.ModelVersion
 	}
 	rec.Summary = record.Summarize(rec.Tests, required)
 	if rec.ObservationsDigest, rec.ResultsDigest, err = record.DeterministicDigests(rec.Tests); err != nil {
@@ -261,7 +263,7 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 	}
 	defer os.RemoveAll(cdir)
 
-	job := sandbox.Job{ArtifactDir: cfg.ArtifactDir, ArtifactDigest: tree, Workspace: ws, Command: c.Run.Command, WorkspaceWrite: c.Run.WorkspaceWrite,
+	job := sandbox.Job{ArtifactDir: cfg.ArtifactDir, ArtifactDigest: tree, PackageDigest: cfg.PackageDigest, PackageArchive: cfg.PackageArchive, Workspace: ws, Command: c.Run.Command, WorkspaceWrite: c.Run.WorkspaceWrite,
 		TimeoutSeconds: c.Limits.TimeoutSeconds, MaxMemoryMB: c.Limits.MaxMemoryMB, MaxPIDs: c.Limits.MaxPIDs, MaxOutputBytes: c.Limits.MaxOutputBytes}
 	artPath, wsPath := cfg.Sandbox.Paths(job)
 

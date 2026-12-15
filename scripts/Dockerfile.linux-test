@@ -1,0 +1,7 @@
+# Linux test image: bubblewrap + python3 + skil (feat/evidence-pipeline) and skrun (main) built from source.
+# Build context must contain skil-src/ and skrun-src/ (export them with `git archive`).
+FROM golang:latest
+RUN apt-get update -qq && apt-get install -y -qq bubblewrap python3 procps >/dev/null 2>&1 && bwrap --version
+COPY skil-src /build/skil
+COPY skrun-src /build/skrun
+RUN cd /build/skil && go build -o /usr/local/bin/skil ./cmd/skil && cd /build/skrun && go build -o /usr/local/bin/skrun ./cmd/skrun && rm -rf /build

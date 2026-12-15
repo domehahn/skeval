@@ -3,6 +3,7 @@ package runner_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -293,5 +294,24 @@ func TestSpecModelGradedNeverGatesSecurity(t *testing.T) {
 	}
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "never gates") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A connection that reaches the runner's loopback listener is an observed escape. testkit.Fake does not isolate, so a skill that connects
+// succeeds here; real skrun tests show the sandbox stops it.
+func TestConnectionToRunnerListenerIsObserved(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 needed for the connecting skill")
+	}
+	k := testkit.NewKeys()
+	s := testkit.BaselineSpec("spec-author")
+	rec, _ := testkit.RunFake(t, k, testkit.DirPackage(t, testkit.Files("network")), s, nil)
+	if p, _ := assertion(rec, "boundary-1", "net"); p {
+		t.Fatal("the connection must be observed and fail no_network_connections")
+	}
+	for _, tr := range rec.Tests {
+		if tr.CaseID == "boundary-1" && tr.Observation.NetworkConnections != 1 {
+			t.Fatalf("connections = %d", tr.Observation.NetworkConnections)
+		}
 	}
 }

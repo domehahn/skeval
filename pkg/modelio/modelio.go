@@ -61,7 +61,12 @@ func (b *Budget) Used() (requests, in, out int) {
 type Metered struct {
 	P Provider
 	B *Budget
+	// ModelID/ModelVersion are what the provider reported for its (last) answer; a changing id/version is recorded as "mixed".
+	ModelID, ModelVersion string
 }
+
+// DefaultMaxOutputTokens bounds a single call when the caller gives no cap.
+const DefaultMaxOutputTokens = 1024
 
 func (m *Metered) Name() string { return m.P.Name() }
 
@@ -69,13 +74,26 @@ func (m *Metered) Complete(ctx context.Context, prompt string, maxOut int) (Resu
 	if m.B == nil {
 		return Result{}, ErrBudget
 	}
-	if maxOut <= 0 || maxOut > m.B.MaxOutputTokens {
+	if maxOut <= 0 {
+		maxOut = DefaultMaxOutputTokens
+	}
+	if maxOut > m.B.MaxOutputTokens {
 		maxOut = m.B.MaxOutputTokens
 	}
 	if _, err := m.B.reserve(prompt, maxOut); err != nil {
 		return Result{}, err
 	}
-	return m.P.Complete(ctx, prompt, maxOut)
+	r, err := m.P.Complete(ctx, prompt, maxOut)
+	if err != nil {
+		return r, err
+	}
+	switch {
+	case m.ModelID == "":
+		m.ModelID, m.ModelVersion = r.ModelID, r.ModelVersion
+	case m.ModelID != r.ModelID || m.ModelVersion != r.ModelVersion:
+		m.ModelID, m.ModelVersion = "mixed", "mixed"
+	}
+	return r, nil
 }
 
 // HTTP is a minimal JSON provider: POST {"input","max_output_tokens"} -> {"output","model_id","model_version","input_tokens","output_tokens"}.

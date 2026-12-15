@@ -179,8 +179,10 @@ func Run(t testing.TB, tl Tools, k *Keys, pkg *Package, s *spec.Spec, auth dsse.
 	cfg := &runner.Config{
 		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, Authorization: auth, Trust: k.Roots(t), Environment: Environment,
 		ReplayDir: t.TempDir(), RunnerKey: k.Runner, WorkRoot: t.TempDir(), CanaryRoot: t.TempDir(),
-		Sandbox: &sandbox.Skrun{Bin: tl.Skrun, Environment: Environment, AssuranceKey: k.Assurance, ReceiptKey: k.Receipt, ControlDir: t.TempDir()},
 	}
+	gate := NewGate(t, k.Assurance, Environment)
+	cfg.Sandbox = &sandbox.Skrun{Bin: tl.Skrun, Environment: Environment, Issuer: gate, GateURL: gate.URL(), GateToken: gate.Token, KeySetFile: gate.KeySetFile(t),
+		ReceiptKey: k.Receipt, ControlDir: t.TempDir()}
 	if mutate != nil {
 		mutate(cfg)
 	}
@@ -198,3 +200,12 @@ func ReSign(t testing.TB, key ed25519.PrivateKey, r *record.Record) dsse.Envelop
 }
 
 func Digest(v any) string { d, _ := canon.DigestOf(v); return d }
+
+// WriteFakeSkrun writes a program that behaves like a skrun that cannot start a sandbox: it exits 0 and writes no receipt.
+func WriteFakeSkrun(t testing.TB) string {
+	p := filepath.Join(t.TempDir(), "skrun")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
