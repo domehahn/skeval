@@ -111,7 +111,8 @@ func handleRun(args []string) error {
 	skrunBin := fs.String("skrun", "skrun", "skrun binary")
 	issuerURL := fs.String("issuer-url", "", "assurance gate endpoint that issues the skgate execution authorization for one run (POST IssueRequest json -> {\"signed_authorization\":...})")
 	gateURL := fs.String("gate-url", "", "assurance gate base url skrun consumes at")
-	tokenFile := fs.String("gate-token-file", "", "gate bearer token file")
+	tokenFile := fs.String("gate-token-file", "", "gate bearer token file (the skrun runner role: consume, status, complete)")
+	issuerTokenFile := fs.String("issuer-token-file", "", "bearer token file for --issuer-url (skgate's evaluation-issuer role); default: the --gate-token-file token")
 	gateKeys := fs.String("gate-keys", "", "gate public key / key set file given to skrun")
 	receiptKey := fs.String("receipt-key", "", "skrun receipt signing key file (hex 64-byte, 0600); its public key must be a runtime-receipt root")
 	if err := fs.Parse(args); err != nil {
@@ -147,6 +148,12 @@ func handleRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	issuerTok := tok
+	if *issuerTokenFile != "" {
+		if issuerTok, err = os.ReadFile(*issuerTokenFile); err != nil {
+			return err
+		}
+	}
 	pd := ""
 	if *pkg != "" {
 		if pd, err = treedigest.FileDigest(*pkg); err != nil {
@@ -160,7 +167,7 @@ func handleRun(args []string) error {
 	defer os.RemoveAll(ctrl)
 	cfg := &runner.Config{Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, Trust: roots, Environment: *env,
 		ReplayDir: *replay, RunnerKey: rk,
-		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, Issuer: httpIssuer{url: *issuerURL, token: strings.TrimSpace(string(tok))}, GateURL: *gateURL,
+		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, Issuer: httpIssuer{url: *issuerURL, token: strings.TrimSpace(string(issuerTok))}, GateURL: *gateURL,
 			GateToken: strings.TrimSpace(string(tok)), KeySetFile: *gateKeys, ReceiptKey: rck, ControlDir: ctrl}}
 	rec, signed, err := runner.Run(context.Background(), cfg)
 	if err != nil {

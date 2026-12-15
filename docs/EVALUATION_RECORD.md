@@ -106,6 +106,15 @@ Consumer rules (`record.OpenVerified` implements them for Go consumers):
 5. skil's existing `eval-result-v1` is a different, skil-internal shape (its runtime adapter, `runs[]/trace`); skeval does not forge it. skil needs
    a small adapter that reads the Verified Evaluation (it is a separate signed input, not a rewrite of eval-result).
 
+## 7a. The supply-chain end-to-end test
+
+`scripts/supplychain-test.sh` (needs `SKIL_SRC`, `SKRUN_SRC`, `SKGATE_SRC` source trees and docker) builds the real skil, skrun and skgate inside a Linux
+container and runs `e2e/supplychain_test.go` and `e2e/supplychain_negative_test.go`: real skill package, real run in skrun's bubblewrap sandbox with the
+execution authorization issued by the real skgate in assurance mode, the independent verifier, `skil evidence emit --verified-evaluation` (complete=true),
+`skgate serve --production` with `require_complete` and `require_evaluation` (ALLOW) and `skrun exec --production --package`; negative paths: failed,
+incomplete, foreign signer, wrong digest, replayed authorizations and tampered records. `skeval run --issuer-token-file` lets the Issuer use its own
+(evaluation-issuer) token next to the gate's runner token.
+
 ## 7. Running the real tests
 
 ```
@@ -121,7 +130,8 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
 
 ## 8. Findings from building this (open items for skrun/skgate)
 
-* skrun main (`1bf5ced4`) passes `--rlimit-as/--rlimit-nproc/--rlimit-nofile` to bubblewrap, which does not know them (bwrap 0.12:
+* (fixed in skrun PR "exec --evaluation and resource limits": the Linux backend now applies limits with `prlimit` inside the sandbox; the text below
+  describes the state this document was written against) skrun main (`1bf5ced4`) passes `--rlimit-as/--rlimit-nproc/--rlimit-nofile` to bubblewrap, which does not know them (bwrap 0.12:
   "Unknown option --rlimit-as"): ANY policy with `resource_limits` makes every Linux run fail. skeval therefore sets no `resource_limits` and
   applies `ulimit -v` in the beacon wrapper (dash has no `ulimit -u`: the process count is bounded by the timeout, the pid namespace that dies with the sandbox, and the host cgroup, not by a per-case `max_pids`); skrun should apply limits itself (prlimit/cgroups).
 * skrun's Seatbelt backend aborts ("signal: abort trap") on this macOS host (Darwin 25.3), so there is no macOS isolation; real tests run on Linux.

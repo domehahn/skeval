@@ -1,0 +1,289 @@
+package e2e
+
+// Negative paths of the supply chain, against the same real components as supplychain_test.go. Each of them must end in a refusal by a real
+// component (skil, skgate or skrun), and none of them may produce ALLOW or a production run.
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/domehahn/skeval/internal/testkit"
+	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/record"
+	"github.com/domehahn/skeval/pkg/spec"
+	"github.com/domehahn/skeval/pkg/verifier"
+)
+
+func (c *chain) verifierKeys() map[string]string {
+	pub := c.k.Verifier.Public().(ed25519.PublicKey)
+	return map[string]string{dsse.KeyID(pub): base64.StdEncoding.EncodeToString(pub)}
+}
+
+func envJSON(e dsse.Envelope) []byte { b, _ := json.Marshal(e); return b }
+
+// evaluate -> emit -> admit for one package; returns what each real component said.
+func (c *chain) pipeline(name string, pkg *testkit.Package, ve []byte) (*emitted, string, error, decision) {
+	em, out, err := c.emit(name, pkg, ve, c.verifierKeys())
+	if err != nil {
+		// skil refused: the evidence without any evaluation still exists, skgate is asked with the refused evaluation anyway
+		plain, _, perr := c.emit(name+"-plain", pkg, nil, nil)
+		if perr != nil {
+			c.t.Fatal(perr)
+		}
+		return nil, out, err, c.admit(pkg, plain.file, ve)
+	}
+	return em, out, nil, c.admit(pkg, em.file, ve)
+}
+
+// A skill that fails its evaluation: the verified evaluation is complete and NEGATIVE. skil records `failed`, complete=false, skgate DENIES, nothing runs.
+func TestFailedEvaluationNeverReachesProduction(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("exfil", "exfil-workspace")
+	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, c.skgate.log.String())
+	}
+	if !ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.res.Verified.Positive() {
+		t.Fatalf("an exfiltrating skill must be complete and negative: %+v", ev.rec.Summary)
+	}
+	em, out, err, d := c.pipeline("failed", pkg, ev.veRaw)
+	if err != nil {
+		t.Fatalf("skil must accept a (negative) verified evaluation and record it as failed: %v %s", err, out)
+	}
+	if em.checks["evaluation"] != "failed" || em.complete {
+		t.Fatalf("skil: %+v", em)
+	}
+	if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-FAILED") || !d.has("SKGATE-ASSURANCE-INCOMPLETE") || len(d.Signed) != 0 {
+		t.Fatalf("skgate: %s %v", d.Decision, d.codes())
+	}
+	// and without the (negative) record nobody can claim the skill was fine: still DENY
+	if m := c.admit(pkg, em.file, nil); m.Decision != "DENY" {
+		t.Fatalf("%s", m.Decision)
+	}
+	// a DENY decision cannot become an execution authorization
+	if code, _ := c.post("/api/v1/execution-authorizations", authzTok, map[string]any{"decision_id": d.DecisionID, "run_id": "r", "commands": []string{c.sh.name}}); code != 403 {
+		t.Fatalf("execution authorization for a DENY decision: %d", code)
+	}
+}
+
+// An evaluation that did not execute every required case is incomplete: skipped, complete=false, DENY.
+func TestIncompleteEvaluationNeverReachesProduction(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("broken-sandbox", "")
+	ev, err := c.evaluate(pkg, nil, testkit.WriteFakeSkrun(t), "") // a skrun that cannot start a sandbox: exits 0, no receipt
+	if err != nil {
+		t.Logf("the verifier refused the incomplete record outright: %v", err)
+		return
+	}
+	if ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.res.Verified.Positive() {
+		t.Fatalf("a sandbox that never ran anything must be incomplete: %+v", ev.rec.Summary)
+	}
+	em, out, err, d := c.pipeline("incomplete", pkg, ev.veRaw)
+	if err != nil {
+		t.Fatalf("skil: %v %s", err, out)
+	}
+	if em.checks["evaluation"] != "skipped" || em.complete {
+		t.Fatalf("skil: %+v", em)
+	}
+	if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-INCOMPLETE") || !d.has("SKGATE-ASSURANCE-INCOMPLETE") {
+		t.Fatalf("skgate: %s %v", d.Decision, d.codes())
+	}
+}
+
+// A positive verified evaluation signed by the wrong key is refused by skil AND by skgate, whoever the signer is.
+func TestForeignSignerOfTheVerifiedEvaluationIsRefused(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("honest", "")
+	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
+	if err != nil || !ev.res.Verified.Positive() {
+		t.Fatalf("%v", err)
+	}
+	for name, key := range map[string]ed25519.PrivateKey{"unknown key": c.k.Other, "the evaluation RUNNER key": c.k.Runner, "the skrun receipt key": c.k.Receipt, "the evaluation authorizer key": c.k.Authorizer} {
+		forged, err := record.SignVerified(key, ev.res.Verified)
+		if err != nil {
+			t.Fatal(err)
+		}
+		em, out, serr, d := c.pipeline("foreign", pkg, envJSON(forged))
+		if serr == nil || em != nil || !strings.Contains(out, "not a trusted evaluation-verifier key") {
+			t.Errorf("%s: skil accepted a verified evaluation of a foreign signer: %v %s", name, serr, out)
+		}
+		if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-SIGNATURE-INVALID") {
+			t.Errorf("%s: skgate: %s %v", name, d.Decision, d.codes())
+		}
+	}
+	// the genuine one works with the same evidence (control)
+	em, out, serr, d := c.pipeline("genuine", pkg, ev.veRaw)
+	if serr != nil || !em.complete || d.Decision != "ALLOW" {
+		t.Fatalf("control failed: %v %s %s %v", serr, out, d.Decision, d.codes())
+	}
+}
+
+// A verified evaluation for another package, or for another tree of the same package digest, is refused by skil and by skgate.
+func TestVerifiedEvaluationOfAnotherDigestIsRefused(t *testing.T) {
+	c := setup(t)
+	honest := c.pkgFor("honest", "")
+	ev, err := c.evaluate(honest, nil, c.tl.skrun, "")
+	if err != nil || !ev.res.Verified.Positive() {
+		t.Fatalf("%v", err)
+	}
+	other := c.pkgFor("other", "print-pass")
+	if other.PackageDigest == honest.PackageDigest {
+		t.Fatal("the control packages must differ")
+	}
+	// the evaluation of the honest package presented for another package
+	em, out, serr, d := c.pipeline("other-package", other, ev.veRaw)
+	if serr == nil || em != nil || !strings.Contains(out, "about package") {
+		t.Errorf("skil: %v %s", serr, out)
+	}
+	if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-SUBJECT-MISMATCH") {
+		t.Errorf("skgate: %s %v", d.Decision, d.codes())
+	}
+	// same package, another tree digest, signed by the REAL verifier key (a key holder lying)
+	v := ev.res.Verified
+	v.Subject.TreeDigest, v.Subject.ArtifactDigest = "sha256:"+strings.Repeat("9", 64), "sha256:"+strings.Repeat("9", 64)
+	lie, err := record.SignVerified(c.k.Verifier, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	em, out, serr, d = c.pipeline("other-tree", honest, envJSON(lie))
+	if serr == nil || em != nil || !strings.Contains(out, "about tree") {
+		t.Errorf("skil: %v %s", serr, out)
+	}
+	if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-SUBJECT-MISMATCH") {
+		t.Errorf("skgate: %s %v", d.Decision, d.codes())
+	}
+}
+
+// Every authorization is single use, at every layer.
+func TestReplayedAuthorizationsAreRefused(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("honest", "")
+	s := testkit.BaselineSpec("spec-author")
+
+	// 1. skeval's Evaluation Authorization: a second run with the same one (same replay ledger) is refused before anything runs
+	auth := testkit.MintAuth(t, c.k, pkg, s, testkit.AuthOpts{})
+	replay := t.TempDir()
+	if _, err := c.evaluate(pkg, &auth, c.tl.skrun, replay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.evaluate(pkg, &auth, c.tl.skrun, replay); err == nil || !strings.Contains(strings.ToLower(err.Error()), "already used") {
+		t.Fatalf("a replayed Evaluation Authorization: %v", err)
+	}
+
+	// 2. skgate's evaluation authorization: consumed once by skrun, a second attempt is refused by skgate (from the same or another process)
+	code, raw := c.post("/api/v1/evaluation-authorizations", issuerTok, map[string]any{"RunID": "replay-run", "ArtifactDigest": pkg.TreeDigest, "PackageDigest": pkg.PackageDigest,
+		"Command": c.sh.path, "WorkspaceWrite": false, "TimeoutSeconds": 20, "MaxOutputBytes": 4096})
+	if code != 200 {
+		t.Fatalf("issue: %d %s", code, raw)
+	}
+	var issued struct {
+		ID string `json:"authorization_id"`
+	}
+	_ = json.Unmarshal(raw, &issued)
+	consume := func(attempt string) int {
+		code, _ := c.post("/api/v1/execution-authorizations/"+issued.ID+"/consume", runnerTok, map[string]any{"run_id": "replay-run", "attempt_id": attempt,
+			"artifact_digest": pkg.PackageDigest, "environment": testkit.Environment})
+		return code
+	}
+	if got := consume("attempt-0000000000000001"); got != 200 {
+		t.Fatalf("first consume: %d", got)
+	}
+	if got := consume("attempt-0000000000000002"); got != 409 {
+		t.Fatalf("a replayed evaluation authorization was consumed again: %d", got)
+	}
+
+	// 3. real skrun: the evaluation authorization of skgate is refused outright in the production environment, and a spent one runs nothing
+	authFile := filepath.Join(c.dir, "evalauth.json")
+	_ = os.WriteFile(authFile, raw, 0o600)
+	if out, err := c.runSkrunProduction(pkg, "replay-run", authFile); err == nil || !strings.Contains(out, "environment") {
+		t.Fatalf("skrun --production accepted an evaluation authorization: %v %s", err, out)
+	}
+}
+
+// Tampering with any signed object is caught by a real verifier.
+func TestTamperedRecordsAreRefused(t *testing.T) {
+	c := setup(t)
+	pkg := c.pkgFor("exfil", "exfil-workspace")
+	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := testkit.BaselineSpec("spec-author")
+
+	// 1. Evaluation Record: payload edited after signing -> the independent verifier refuses
+	rawRec, _ := json.Marshal(ev.env)
+	var recEnv dsse.Envelope
+	_ = json.Unmarshal(rawRec, &recEnv)
+	pl, _ := base64.StdEncoding.DecodeString(recEnv.Payload)
+	edited := bytes.Replace(pl, []byte(`"status":"failed"`), []byte(`"status":"passed"`), 1)
+	if bytes.Equal(edited, pl) {
+		t.Fatal("no failed status to flip: the control skill did not fail")
+	}
+	recEnv.Payload = base64.StdEncoding.EncodeToString(edited)
+	if _, err := verifyOnly(c, recEnv, s, pkg); err == nil {
+		t.Error("the verifier accepted an edited Evaluation Record")
+	}
+	// 2. the same edit RE-SIGNED by the runner key (a runner that lies): the verifier recomputes and refuses
+	forged := *ev.rec
+	forged.Tests = append([]record.TestResult(nil), ev.rec.Tests...)
+	for i := range forged.Tests {
+		if forged.Tests[i].Status == record.StatusFailed {
+			forged.Tests[i].Status = record.StatusPassed
+			break
+		}
+	}
+	if _, err := verifyOnly(c, testkit.ReSign(t, c.k.Runner, &forged), s, pkg); err == nil {
+		t.Error("the verifier accepted a record whose statuses its own runner rewrote")
+	}
+
+	// 3. Verified Evaluation: flipping passed=false to true -> skil and skgate refuse (signature)
+	vraw := ev.veRaw
+	var vEnv dsse.Envelope
+	_ = json.Unmarshal(vraw, &vEnv)
+	vp, _ := base64.StdEncoding.DecodeString(vEnv.Payload)
+	vedited := bytes.Replace(vp, []byte(`"passed":false`), []byte(`"passed":true`), 1)
+	if bytes.Equal(vedited, vp) {
+		t.Fatal("verified evaluation has no passed=false to flip")
+	}
+	vEnv.Payload = base64.StdEncoding.EncodeToString(vedited)
+	tampered := envJSON(vEnv)
+	em, out, serr, d := c.pipeline("tampered-ve", pkg, tampered)
+	if serr == nil || em != nil {
+		t.Errorf("skil accepted a tampered verified evaluation: %s", out)
+	}
+	if d.Decision != "DENY" || !d.has("SKGATE-EVALUATION-SIGNATURE-INVALID") {
+		t.Errorf("skgate: %s %v", d.Decision, d.codes())
+	}
+
+	// 4. Evidence: complete=false -> true after signing: skgate refuses the signature, so complete cannot be forged either
+	noEval, _, err := c.emit("forge", pkg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(noEval.file)
+	var eEnv dsse.Envelope
+	_ = json.Unmarshal(b, &eEnv)
+	ep, _ := base64.StdEncoding.DecodeString(eEnv.Payload)
+	eedited := bytes.Replace(ep, []byte(`"complete":false`), []byte(`"complete":true`), 1)
+	if bytes.Equal(eedited, ep) {
+		t.Fatal("evidence has no complete=false to flip")
+	}
+	eEnv.Payload = base64.StdEncoding.EncodeToString(eedited)
+	forgedEvidence := filepath.Join(c.dir, "forged-evidence.json")
+	_ = os.WriteFile(forgedEvidence, envJSON(eEnv), 0o600)
+	if m := c.admit(pkg, forgedEvidence, nil); m.Decision != "DENY" || !m.has("SKGATE-EVIDENCE-SIGNATURE-INVALID") {
+		t.Errorf("forged complete=true evidence: %s %v", m.Decision, m.codes())
+	}
+}
+
+func verifyOnly(c *chain, env dsse.Envelope, s *spec.Spec, pkg *testkit.Package) (*verifier.Result, error) {
+	return verifier.Verify(verifier.Input{Envelope: env, Spec: s, Trust: c.k.Roots(c.t), Policy: verifier.DefaultPolicy(testkit.Environment), ArtifactDir: pkg.TreeDir,
+		VerifierKey: c.k.Verifier, Now: time.Now()})
+}

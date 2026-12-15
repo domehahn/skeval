@@ -1,8 +1,10 @@
 # Evaluation Authorization v1 (trust bootstrap for running an unadmitted artifact)
 
-Status: design plus the skeval side (implemented in `pkg/evalauth`). The skgate side (issuing) and the skrun side (an `evaluation` mode that
-consumes it) are specified here and are implemented in those repositories. Until skrun has that mode, skeval uses the documented interim
-bridge (section 7), which is weaker in exactly the ways listed there.
+Status: design plus the skeval side (implemented in `pkg/evalauth`). The skgate side (the Evaluation Issuer: `POST /api/v1/evaluation-authorizations`,
+see skgate `docs/EVALUATION_ISSUER.md`) and the skrun side (`skrun exec --evaluation`, see skrun `docs/EVALUATION_MODE.md`) are implemented in those
+repositories (skgate PR "Evaluation Issuer", skrun PR "exec --evaluation and resource limits"). skeval's sandbox adapter still uses the documented
+interim bridge (section 7) against the real skgate Issuer; switching it to the native skrun mode is the remaining step, and
+`e2e/supplychain_test.go` runs the bridge end to end against the real skgate, skil and skrun.
 
 ## 1. The bootstrap problem
 
@@ -130,7 +132,7 @@ listed in `docs/EVALUATION_RECORD.md` ("Consumer contract"). Consumers must trea
   the verifier re-verifies the EA itself); (c) only the pinned `sh` is identity-checked, not the interpreter it execs; (d) no observed
   writes outside the workspace and no stub endpoint. The record states `isolation.bridge: "skrun-production-envelope"` so a verifier policy can
   refuse the bridge once native mode exists (`require_native_evaluation_mode`).
-* **Issuer contract (skgate to implement)**: `POST <issuer-url>` with `{"RunID","ArtifactDigest","PackageDigest","Command","WorkspaceWrite",
+* **Issuer contract (implemented in skgate; the member names below are what skeval's `--issuer-url` client sends)**: `POST <issuer-url>` with `{"RunID","ArtifactDigest","PackageDigest","Command","WorkspaceWrite",
   "TimeoutSeconds","MaxOutputBytes"}` and `Authorization: Bearer <token>`; the Issuer must (1) hold the matching EA (not part of this request:
   the assurance deployment correlates it by runner identity/task), (2) refuse when the EA is expired/used/another artifact, (3) answer
   `{"signed_authorization": <DSSE execution authorization>}` with `max_uses: 1`, `environment: assurance-*`, `executables` pinning `sh`, and the
