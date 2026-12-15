@@ -52,7 +52,8 @@ M = [
 
 def run(sel, linux):
     if linux:
-        cmd = [str(ROOT / "scripts" / "linux-test.sh")] + sel.split()
+        import os
+        cmd = [os.environ.get("SKEVAL_LINUX_TEST", str(ROOT / "scripts" / "linux-test.sh"))] + sel.split()
     else:
         cmd = ["go", "test", "-count=1"] + sel.split()
     p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
