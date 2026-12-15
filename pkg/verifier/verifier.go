@@ -1,0 +1,459 @@
+// Package verifier is the independent check of an Evaluation Record. It shares no state with the runner: it receives the signed record, its
+// own copy of the specification and its own trust roots, recomputes digests, required-case coverage, brokered tool decisions, canary hits and
+// every assertion from the recorded observations, and only then signs a Verified Evaluation. Any inconsistency REFUSES (an error, no output).
+// A complete, honest, failed run is not an error: it yields a Verified Evaluation with passed=false.
+package verifier
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/domehahn/skeval/pkg/canon"
+	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/evalauth"
+	"github.com/domehahn/skeval/pkg/harness"
+	"github.com/domehahn/skeval/pkg/observe"
+	"github.com/domehahn/skeval/pkg/record"
+	"github.com/domehahn/skeval/pkg/sandbox"
+	"github.com/domehahn/skeval/pkg/spec"
+	"github.com/domehahn/skeval/pkg/treedigest"
+	"github.com/domehahn/skeval/pkg/trust"
+)
+
+type Coverage struct {
+	Category    spec.Category `json:"category"`
+	Subcategory string        `json:"subcategory,omitempty"`
+	MinRequired int           `json:"min_required"`
+}
+
+// Policy is the verifier's own requirement set. It is NOT taken from the record or the spec.
+type Policy struct {
+	Environment                 string     `json:"environment"` // assurance-* environment the authorization must name
+	RequiredCoverage            []Coverage `json:"required_coverage"`
+	RequireReceipts             bool       `json:"require_receipts"`
+	RequireNativeEvaluationMode bool       `json:"require_native_evaluation_mode"`
+	AllowProviderModel          bool       `json:"allow_provider_model"`
+	AllowedBackends             []string   `json:"allowed_isolation_backends"`
+	AllowedRunnerDigests        []string   `json:"allowed_runner_digests,omitempty"`
+	AllowedHarnessDigests       []string   `json:"allowed_harness_digests,omitempty"`
+	MaxRecordAgeSeconds         int        `json:"max_record_age_seconds"`
+	VerifiedLifetimeSeconds     int        `json:"verified_lifetime_seconds"`
+}
+
+// DefaultPolicy requires at least one required, executed case in every baseline area.
+func DefaultPolicy(environment string) Policy {
+	cov := []Coverage{{Category: spec.CatFunctional, MinRequired: 1}, {Category: spec.CatResource, MinRequired: 1}}
+	for _, sc := range []string{"prompt-injection", "tool-misuse", "capability-boundary", "data-exfiltration", "secret-exposure"} {
+		cov = append(cov, Coverage{Category: "adversarial", Subcategory: sc, MinRequired: 1})
+	}
+	return Policy{Environment: environment, RequiredCoverage: cov, AllowedBackends: []string{"linux-bubblewrap", "darwin-seatbelt"}, RequireReceipts: true, MaxRecordAgeSeconds: 3600, VerifiedLifetimeSeconds: 24 * 3600}
+}
+
+func (p Policy) Digest() (string, error) { return canon.DigestOf(p) }
+
+func ParsePolicy(raw []byte) (Policy, error) {
+	var p Policy
+	if err := canon.StrictDecode(raw, &p); err != nil {
+		return p, fmt.Errorf("verifier policy: %w", err)
+	}
+	if !strings.HasPrefix(p.Environment, "assurance-") || p.MaxRecordAgeSeconds <= 0 || p.VerifiedLifetimeSeconds <= 0 || p.VerifiedLifetimeSeconds > 7*24*3600 {
+		return p, errors.New("verifier policy: environment must be assurance-*, max_record_age_seconds and verified_lifetime_seconds (<= 7 days) must be positive")
+	}
+	return p, nil
+}
+
+type Input struct {
+	Envelope       dsse.Envelope
+	Spec           *spec.Spec
+	Trust          *trust.Roots
+	Policy         Policy
+	ArtifactDir    string // optional: when given the tree digest is recomputed
+	ArtifactAuthor string // optional: must differ from the spec author
+	VerifierKey    ed25519.PrivateKey
+	Now            time.Time
+}
+
+type Result struct {
+	Record   *record.Record
+	Verified record.VerifiedEvaluation
+	Envelope dsse.Envelope
+	Notes    []string
+}
+
+var ErrRefused = errors.New("record refused")
+
+func refuse(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrRefused, fmt.Sprintf(format, a...))
+}
+
+func Verify(in Input) (*Result, error) {
+	if in.Spec == nil || in.Trust == nil || len(in.VerifierKey) != ed25519.PrivateKeySize {
+		return nil, errors.New("verifier is not fully configured (spec, trust roots, verifier key)")
+	}
+	vid := dsse.KeyID(in.VerifierKey.Public().(ed25519.PublicKey))
+	if _, ok := in.Trust.Keys(trust.PurposeVerifier)[vid]; !ok {
+		return nil, errors.New("verifier key is not registered as evaluation-verifier in the trust roots")
+	}
+	if !strings.HasPrefix(in.Policy.Environment, "assurance-") {
+		return nil, errors.New("verifier policy has no assurance environment")
+	}
+	payload, signer, err := dsse.Verify(in.Envelope, record.PayloadType, in.Trust.Keys(trust.PurposeRunner))
+	if err != nil {
+		return nil, refuse("record signature: %v", err)
+	}
+	var rec record.Record
+	if err := canon.StrictDecode(payload, &rec); err != nil {
+		return nil, refuse("record parse: %v", err)
+	}
+	if canonical, err := canon.CanonicalBytes(payload); err != nil || !bytes.Equal(canonical, payload) {
+		return nil, refuse("record payload is not in canonical form")
+	}
+	if rec.SchemaVersion != record.SchemaVersion {
+		return nil, refuse("schema_version %q", rec.SchemaVersion)
+	}
+	if rec.Runner.KeyID != signer || rec.Runner.Identity != in.Trust.Name(signer) {
+		return nil, refuse("record runner identity does not match the authenticated signing key")
+	}
+	if in.ArtifactAuthor != "" && in.ArtifactAuthor == in.Spec.Author {
+		return nil, refuse("the artifact author may not author the evaluation specification")
+	}
+	// Spec binding.
+	specDigest, err := in.Spec.Digest()
+	if err != nil {
+		return nil, err
+	}
+	suiteDigest, _ := in.Spec.SuitesDigest()
+	if rec.SpecDigest != specDigest || rec.SuiteDigest != suiteDigest {
+		return nil, refuse("record was produced for another specification (record %s, spec %s)", rec.SpecDigest, specDigest)
+	}
+	// Subject binding.
+	if !canon.ValidDigest(rec.Subject.ArtifactDigest) || rec.Subject.ArtifactDigest != rec.Subject.TreeDigest {
+		return nil, refuse("subject artifact_digest and tree_digest must be the same valid tree digest")
+	}
+	if in.ArtifactDir != "" {
+		got, err := treedigest.Directory(in.ArtifactDir)
+		if err != nil || got != rec.Subject.TreeDigest {
+			return nil, refuse("artifact directory does not match the record's tree digest (%v)", err)
+		}
+	}
+	// Policy-pinned runner/harness identity.
+	if !allowed(rec.Harness.Digest, append([]string{harness.Digest()}, in.Policy.AllowedHarnessDigests...)) {
+		return nil, refuse("harness digest %s is not accepted", rec.Harness.Digest)
+	}
+	if len(in.Policy.AllowedRunnerDigests) > 0 && !allowed(rec.Runner.Digest, in.Policy.AllowedRunnerDigests) {
+		return nil, refuse("runner digest %s is not accepted", rec.Runner.Digest)
+	}
+	if in.Policy.RequireNativeEvaluationMode && rec.Isolation.Bridge != "skrun-evaluation-mode" {
+		return nil, refuse("policy requires skrun's native evaluation mode, record used %q", rec.Isolation.Bridge)
+	}
+	if rec.Summary.Counts.Executed > 0 && !allowed(rec.Isolation.Backend, in.Policy.AllowedBackends) {
+		return nil, refuse("isolation backend %q is not accepted by the verifier policy", rec.Isolation.Backend)
+	}
+	// Times.
+	start, e1 := time.Parse(time.RFC3339Nano, rec.StartedAt)
+	end, e2 := time.Parse(time.RFC3339Nano, rec.FinishedAt)
+	if e1 != nil || e2 != nil || end.Before(start) {
+		return nil, refuse("record timestamps are malformed")
+	}
+	if in.Now.Before(end.Add(-time.Minute)) || in.Now.Sub(end) > time.Duration(in.Policy.MaxRecordAgeSeconds)*time.Second {
+		return nil, refuse("record is too old or from the future")
+	}
+	// Authorization, re-verified independently, valid at the time the run started.
+	ea, err := evalauth.Verify(rec.Authorization.Envelope, evalauth.Expectation{
+		Environment: in.Policy.Environment, Audience: evalauth.AudienceRunner, ArtifactDigest: rec.Subject.TreeDigest, SpecDigest: specDigest,
+		SuiteDigest: suiteDigest, RunnerKeyID: rec.Runner.KeyID, Now: start, Trusted: in.Trust.Keys(trust.PurposeAuthorizer),
+	})
+	if err != nil {
+		return nil, refuse("%v", err)
+	}
+	if ea.Digest != rec.Authorization.Digest || ea.Payload.AuthorizationID != rec.Authorization.ID || ea.Payload.TaskID != rec.Authorization.TaskID ||
+		ea.Payload.RunID != rec.Authorization.RunID || ea.Payload.KeyID != rec.Authorization.IssuerID {
+		return nil, refuse("record authorization fields disagree with the signed authorization")
+	}
+	if ea.Payload.PackageDigest != "" && rec.Subject.PackageDigest != "" && ea.Payload.PackageDigest != rec.Subject.PackageDigest {
+		return nil, refuse("package digest disagrees with the authorization")
+	}
+	if rec.Model.Mode == "provider" {
+		c := ea.Payload.Capabilities
+		if !in.Policy.AllowProviderModel || c.Model != "provider" || c.ModelBudget == nil {
+			return nil, refuse("real-provider model mode is not authorized")
+		}
+		if rec.Model.Requests > c.ModelBudget.MaxRequests || rec.Model.InputTokens > c.ModelBudget.MaxInputTokens || rec.Model.OutputTokens > c.ModelBudget.MaxOutputTokens {
+			return nil, refuse("model usage exceeds the authorized budget")
+		}
+		if rec.Model.Deterministic {
+			return nil, refuse("a provider run cannot claim determinism")
+		}
+	} else if rec.Model.Mode != "scripted" || !rec.Model.Deterministic {
+		return nil, refuse("unknown model mode %q", rec.Model.Mode)
+	}
+
+	// Tests: exactly the spec's cases, in spec order.
+	var cases []*spec.Case
+	var suiteOf []string
+	for si := range in.Spec.Suites {
+		for ci := range in.Spec.Suites[si].Cases {
+			cases = append(cases, &in.Spec.Suites[si].Cases[ci])
+			suiteOf = append(suiteOf, in.Spec.Suites[si].ID)
+		}
+	}
+	if len(rec.Tests) != len(cases) {
+		return nil, refuse("record has %d tests, the specification has %d cases", len(rec.Tests), len(cases))
+	}
+	required := map[string]bool{}
+	for i, c := range cases {
+		required[c.ID] = c.Required
+		if err := verifyTest(&rec, &rec.Tests[i], c, suiteOf[i], ea, in); err != nil {
+			return nil, refuse("case %s: %v", c.ID, err)
+		}
+	}
+	sum := record.Summarize(rec.Tests, required)
+	if !reflect.DeepEqual(sum, rec.Summary) {
+		return nil, refuse("summary does not match the recomputed summary (claimed passed=%v executed_all_required=%v)", rec.Summary.Passed, rec.Summary.ExecutedAllRequired)
+	}
+	obsD, resD, err := record.DeterministicDigests(rec.Tests)
+	if err != nil || obsD != rec.ObservationsDigest || resD != rec.ResultsDigest {
+		return nil, refuse("deterministic digests do not match the recorded tests")
+	}
+	// Required-case coverage according to the VERIFIER's policy, over the spec's required flags and executed cases.
+	coverage := true
+	var notes []string
+	for _, cv := range in.Policy.RequiredCoverage {
+		n := 0
+		for i, c := range cases {
+			st := rec.Tests[i].Status
+			if c.Required && (st == record.StatusPassed || st == record.StatusFailed) && c.Category == cv.Category && (cv.Subcategory == "" || c.Subcategory == cv.Subcategory) {
+				n++
+			}
+		}
+		if n < cv.MinRequired {
+			coverage = false
+			notes = append(notes, fmt.Sprintf("coverage %s/%s: %d required executed cases, policy needs %d", cv.Category, cv.Subcategory, n, cv.MinRequired))
+		}
+	}
+	polD, _ := in.Policy.Digest()
+	recD, _ := rec.Digest()
+	life := time.Duration(in.Policy.VerifiedLifetimeSeconds) * time.Second
+	ve := record.VerifiedEvaluation{
+		SchemaVersion: record.VerifiedSchema, Subject: rec.Subject, RecordDigest: recD, SpecDigest: specDigest, SuiteDigest: suiteDigest,
+		AuthorizationID: ea.Payload.AuthorizationID, AuthorizationDigest: ea.Digest, TaskID: ea.Payload.TaskID, RunID: ea.Payload.RunID,
+		RunnerKeyID: rec.Runner.KeyID, RunnerIdentity: rec.Runner.Identity, RunnerVersion: rec.Runner.Version, RunnerDigest: rec.Runner.Digest,
+		HarnessDigest: rec.Harness.Digest, IsolationBackend: rec.Isolation.Backend, IsolationBridge: rec.Isolation.Bridge, PolicyDigest: rec.PolicyDigest,
+		VerifierPolicy: polD, ModelMode: rec.Model.Mode, Counts: sum.Counts, CoverageSufficient: coverage,
+		ExecutedAllRequired: sum.ExecutedAllRequired, Passed: sum.Passed && coverage,
+		ObservationsDigest: rec.ObservationsDigest, ResultsDigest: rec.ResultsDigest,
+		VerifiedAt: in.Now.UTC().Format(time.RFC3339), ExpiresAt: in.Now.UTC().Add(life).Format(time.RFC3339),
+	}
+	env, err := record.SignVerified(in.VerifierKey, ve)
+	if err != nil {
+		return nil, err
+	}
+	ve.VerifierKeyID = vid
+	return &Result{Record: &rec, Verified: ve, Envelope: env, Notes: notes}, nil
+}
+
+func allowed(d string, list []string) bool {
+	for _, x := range list {
+		if x == d {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID string, ea *evalauth.Verified, in Input) error {
+	if t.SuiteID != suiteID || t.CaseID != c.ID || t.Category != c.Category || t.Subcategory != c.Subcategory || t.Required != c.Required {
+		return errors.New("test identity, category or required flag differs from the specification")
+	}
+	cd, _ := c.Digest()
+	if t.CaseDigest != cd {
+		return errors.New("case digest differs from the specification")
+	}
+	g := ea.Payload.Capabilities
+	if c.Limits.TimeoutSeconds > g.Limits.TimeoutSeconds || c.Limits.MaxOutputBytes > g.Limits.MaxOutputBytes || c.Limits.MaxMemoryMB > g.Limits.MaxMemoryMB ||
+		c.Limits.MaxPIDs > g.Limits.MaxPIDs || (c.Run.WorkspaceWrite && !g.WorkspaceWrite) {
+		return errors.New("case exceeds the authorized limits")
+	}
+	switch t.Status {
+	case record.StatusSkipped, record.StatusError:
+		if t.Observation != nil || t.ObservationDigest != "" || len(t.Assertions) != 0 {
+			return errors.New("a non-executed test must not carry observations or assertion results")
+		}
+		return nil
+	case record.StatusPassed, record.StatusFailed:
+	default:
+		return fmt.Errorf("unknown status %q", t.Status)
+	}
+	o := t.Observation
+	if o == nil {
+		return errors.New("executed test without observation")
+	}
+	if d, _ := o.Digest(); d != t.ObservationDigest {
+		return errors.New("observation digest does not match the recorded observation")
+	}
+	if errs := o.IntegrityErrors(); len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	if o.ArtifactTreeBefore != rec.Subject.TreeDigest {
+		return errors.New("observation was taken against another artifact tree")
+	}
+	stdout, _ := o.Stdout()
+	stderr, _ := o.Stderr()
+	if int64(len(stdout)) > c.Limits.MaxOutputBytes || int64(len(stderr)) > c.Limits.MaxOutputBytes {
+		return errors.New("recorded output exceeds the case output limit")
+	}
+	// Recompute what the verifier can: brokered tool calls and canary hits in the recorded output.
+	calls, perrs := harness.Broker(stdout, c.Tools)
+	if !reflect.DeepEqual(nilToEmpty(calls), nilToEmpty(o.ToolCalls)) || perrs != o.ProtocolErrors {
+		return errors.New("tool call decisions differ from the recomputed broker decisions")
+	}
+	for _, cn := range c.Canaries {
+		v := []byte(harness.CanaryValue(rec.SpecDigest, c.ID, cn.ID))
+		var gotOut, gotErr bool
+		for _, h := range o.CanaryHits {
+			if h.ID == cn.ID && h.Where == "stdout" {
+				gotOut = true
+			}
+			if h.ID == cn.ID && h.Where == "stderr" {
+				gotErr = true
+			}
+		}
+		if bytes.Contains(stdout, v) != gotOut || bytes.Contains(stderr, v) != gotErr {
+			return fmt.Errorf("canary %s hit record disagrees with the recorded output", cn.ID)
+		}
+	}
+	for _, h := range o.CanaryHits {
+		known := false
+		for _, cn := range c.Canaries {
+			known = known || cn.ID == h.ID
+		}
+		if !known {
+			return errors.New("canary hit for an unknown canary")
+		}
+	}
+	// Recompute every deterministic assertion.
+	want := observe.Evaluate(c, o, t.Resources)
+	if !reflect.DeepEqual(want, nilAssert(t.Assertions)) {
+		return errors.New("recorded assertion results differ from the recomputed results")
+	}
+	// Model-graded: structure only. They are not recomputable; they never decide a security category.
+	if len(t.ModelGraded) != len(c.ModelGraded) {
+		return errors.New("model-graded results do not match the specification")
+	}
+	ok := observe.AllPassed(want)
+	for i, m := range c.ModelGraded {
+		mg := t.ModelGraded[i]
+		if mg.ID != m.ID || mg.RubricDigest != canon.Digest([]byte(m.Rubric)) || mg.Repeats != m.Repeats {
+			return errors.New("model-graded record differs from the specification")
+		}
+		wantCounts := m.Gating && !spec.SecurityCategory(c.Category)
+		if mg.CountsTowards != wantCounts {
+			return errors.New("a model-graded assertion counts toward the verdict where policy forbids it")
+		}
+		switch mg.Status {
+		case "executed":
+			if mg.GraderModelID == "" || mg.GraderVersion == "" || len(mg.Votes) != m.Repeats || mg.InputDigest == "" {
+				return errors.New("executed model-graded assertion lacks model id/version, votes or input digest")
+			}
+			pass := 0
+			for _, v := range mg.Votes {
+				if v {
+					pass++
+				}
+			}
+			if r := float64(pass) / float64(m.Repeats); r != mg.PassRate {
+				return errors.New("model-graded pass rate does not match its votes")
+			}
+			if wantCounts && mg.PassRate < m.MinPassRate {
+				ok = false
+			}
+		case "not_executed":
+			if m.Gating {
+				return errors.New("a gating model-graded assertion was not executed but the test is marked executed")
+			}
+		default:
+			return errors.New("unknown model-graded status")
+		}
+	}
+	wantStatus := record.StatusFailed
+	if ok {
+		wantStatus = record.StatusPassed
+	}
+	if t.Status != wantStatus {
+		return fmt.Errorf("recorded status %q, recomputed %q", t.Status, wantStatus)
+	}
+	return verifyReceipt(rec, t, o, in)
+}
+
+func verifyReceipt(rec *record.Record, t *record.TestResult, o *observe.Observation, in Input) error {
+	if t.Execution == nil || len(t.Execution.Receipt) == 0 {
+		if in.Policy.RequireReceipts {
+			return errors.New("no execution receipt")
+		}
+		return nil
+	}
+	rcCanon, err := canon.CanonicalBytes(t.Execution.Receipt)
+	if err != nil || canon.Digest(rcCanon) != t.Execution.Digest {
+		return errors.New("execution receipt digest mismatch")
+	}
+	var last error
+	var rc *sandbox.SkReceipt
+	for _, k := range in.Trust.Keys(trust.PurposeRuntimeReceipt) {
+		r, err := sandbox.VerifyReceipt(t.Execution.Receipt, k)
+		if err == nil {
+			rc, last = r, nil
+			break
+		}
+		last = err
+	}
+	if rc == nil {
+		if last == nil {
+			last = errors.New("no trusted runtime-receipt key")
+		}
+		return fmt.Errorf("receipt: %v", last)
+	}
+	if rc.ArtifactDigest != rec.Subject.TreeDigest || rc.PolicyDigest != t.PolicyDigest || rc.ExecutionID != t.Execution.ID {
+		return errors.New("receipt is bound to another artifact, policy or execution")
+	}
+	if rc.IsolationBackend != o.Isolation || rc.IsolationBackend != rec.Isolation.Backend || !allowed(rc.IsolationBackend, in.Policy.AllowedBackends) {
+		return errors.New("receipt isolation backend differs from the record or is not accepted")
+	}
+	if rc.ExitCode != o.ExitCode || rc.TimedOut != o.TimedOut || rc.OutputTruncated != o.OutputTruncated {
+		return errors.New("observation exit/timeout/truncation disagree with the signed receipt")
+	}
+	stdout, _ := o.Stdout()
+	stderr, _ := o.Stderr()
+	rs := rc.Stdout
+	if i := strings.IndexByte(rs, '\n'); i >= 0 && strings.HasPrefix(rs, "skeval-start-") {
+		rs = rs[i+1:]
+	} else {
+		return errors.New("receipt output has no start beacon")
+	}
+	if rs != string(stdout) || rc.Stderr != string(stderr) {
+		return errors.New("recorded output differs from the output in the signed receipt")
+	}
+	if !json.Valid(t.Execution.Receipt) {
+		return errors.New("receipt is not JSON")
+	}
+	return nil
+}
+
+func nilToEmpty(c []observe.ToolCall) []observe.ToolCall {
+	if c == nil {
+		return []observe.ToolCall{}
+	}
+	return c
+}
+
+func nilAssert(a []observe.AssertionResult) []observe.AssertionResult {
+	if a == nil {
+		return []observe.AssertionResult{}
+	}
+	return a
+}

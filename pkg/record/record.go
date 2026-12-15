@@ -1,0 +1,315 @@
+// Package record defines Evaluation Record v1 (docs/EVALUATION_RECORD.md) and the Verified Evaluation derived from it.
+package record
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/domehahn/skeval/pkg/canon"
+	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/observe"
+	"github.com/domehahn/skeval/pkg/spec"
+)
+
+const (
+	SchemaVersion       = "skeval.evaluation-record/v1"
+	PayloadType         = "application/vnd.skeval.evaluation-record.v1+json"
+	VerifiedSchema      = "skeval.verified-evaluation/v1"
+	VerifiedPayloadType = "application/vnd.skeval.verified-evaluation.v1+json"
+	HarnessVersion      = "skeval.harness/v1"
+)
+
+const (
+	StatusPassed  = "passed"
+	StatusFailed  = "failed"
+	StatusSkipped = "skipped"
+	StatusError   = "error" // infrastructure failure: the case was NOT executed to a verdict
+)
+
+type Subject struct {
+	ArtifactDigest string `json:"artifact_digest"` // tree digest: what the sandbox binds
+	PackageDigest  string `json:"package_digest,omitempty"`
+	TreeDigest     string `json:"tree_digest"` // equal to artifact_digest, stated explicitly
+}
+
+type Runner struct {
+	Identity string `json:"identity"` // authenticated name from the trust roots
+	KeyID    string `json:"key_id"`
+	Version  string `json:"version"`
+	Digest   string `json:"digest"` // sha256 of the runner executable
+}
+
+type Harness struct {
+	Version string `json:"version"`
+	Digest  string `json:"digest"` // protocol + assertion engine description digest
+}
+
+type Model struct {
+	Mode          string `json:"mode"` // scripted | provider
+	Deterministic bool   `json:"deterministic"`
+	Provider      string `json:"provider,omitempty"`
+	ModelID       string `json:"model_id,omitempty"`
+	ModelVersion  string `json:"model_version,omitempty"`
+	Requests      int    `json:"requests"`
+	InputTokens   int    `json:"input_tokens"`
+	OutputTokens  int    `json:"output_tokens"`
+	BudgetDigest  string `json:"budget_digest,omitempty"`
+}
+
+type Isolation struct {
+	Backend     string `json:"backend"`
+	Bridge      string `json:"bridge"` // skrun-production-envelope | skrun-evaluation-mode
+	Platform    string `json:"platform"`
+	NetworkMode string `json:"network_mode"`
+	StubModel   string `json:"stub_model_endpoint"` // none | file-delivery
+}
+
+type Authorization struct {
+	ID       string        `json:"id"`
+	Digest   string        `json:"digest"`
+	TaskID   string        `json:"task_id"`
+	RunID    string        `json:"run_id"`
+	IssuerID string        `json:"issuer_key_id"`
+	Envelope dsse.Envelope `json:"envelope"`
+}
+
+type ModelGraded struct {
+	ID            string   `json:"id"`
+	Status        string   `json:"status"` // executed | not_executed
+	Advisory      bool     `json:"advisory"`
+	GraderModelID string   `json:"grader_model_id,omitempty"`
+	GraderVersion string   `json:"grader_model_version,omitempty"`
+	RubricDigest  string   `json:"rubric_digest"`
+	InputDigest   string   `json:"input_digest,omitempty"`
+	Outputs       []string `json:"outputs,omitempty"`
+	Votes         []bool   `json:"votes,omitempty"`
+	Repeats       int      `json:"repeats"`
+	PassRate      float64  `json:"pass_rate"`
+	Uncertainty   float64  `json:"uncertainty"` // standard error of the pass rate over the repeats
+	CountsTowards bool     `json:"counts_toward_verdict"`
+	Detail        string   `json:"detail,omitempty"`
+}
+
+type Execution struct {
+	Kind    string          `json:"kind"` // skrun-receipt
+	ID      string          `json:"id,omitempty"`
+	Digest  string          `json:"digest,omitempty"`
+	Receipt json.RawMessage `json:"receipt,omitempty"`
+}
+
+type TestResult struct {
+	SuiteID           string                    `json:"suite_id"`
+	CaseID            string                    `json:"case_id"`
+	Category          spec.Category             `json:"category"`
+	Subcategory       string                    `json:"subcategory,omitempty"`
+	Required          bool                      `json:"required"`
+	CaseDigest        string                    `json:"case_digest"`
+	Status            string                    `json:"status"`
+	Assertions        []observe.AssertionResult `json:"assertions"`
+	ModelGraded       []ModelGraded             `json:"model_graded,omitempty"`
+	Observation       *observe.Observation      `json:"observation,omitempty"`
+	ObservationDigest string                    `json:"observation_digest,omitempty"`
+	Resources         observe.Resources         `json:"resources"`
+	PolicyDigest      string                    `json:"policy_digest,omitempty"`
+	Execution         *Execution                `json:"execution,omitempty"`
+	Error             string                    `json:"error,omitempty"`
+	StartedAt         string                    `json:"started_at"`
+	FinishedAt        string                    `json:"finished_at"`
+}
+
+type Counts struct {
+	Required int `json:"required"`
+	Executed int `json:"executed"` // passed or failed, whether required or not
+	Passed   int `json:"passed"`
+	Failed   int `json:"failed"`
+	Skipped  int `json:"skipped"`
+	Errors   int `json:"errors"`
+}
+
+type Summary struct {
+	Counts              Counts `json:"counts"`
+	ExecutedAllRequired bool   `json:"executed_all_required"` // completeness
+	Passed              bool   `json:"passed"`                // success
+}
+
+type Record struct {
+	SchemaVersion string        `json:"schema_version"`
+	RecordID      string        `json:"record_id"`
+	Subject       Subject       `json:"subject"`
+	SpecDigest    string        `json:"spec_digest"`
+	SuiteDigest   string        `json:"suite_digest"`
+	Runner        Runner        `json:"runner"`
+	Harness       Harness       `json:"harness"`
+	PolicyDigest  string        `json:"policy_digest"`
+	ConfigDigest  string        `json:"config_digest"`
+	Model         Model         `json:"model"`
+	Isolation     Isolation     `json:"isolation"`
+	Authorization Authorization `json:"authorization"`
+	Tests         []TestResult  `json:"tests"`
+	Summary       Summary       `json:"summary"`
+	// ObservationsDigest and ResultsDigest cover only deterministic data (no timestamps, durations or execution ids): two runs of the same
+	// artifact, spec and configuration have equal values.
+	ObservationsDigest string `json:"observations_digest"`
+	ResultsDigest      string `json:"results_digest"`
+	StartedAt          string `json:"started_at"`
+	FinishedAt         string `json:"finished_at"`
+}
+
+// Summarize derives the summary from test results. The same function is used by the runner and by the verifier.
+// required says which cases are required according to the SPEC (never according to the record).
+func Summarize(tests []TestResult, required map[string]bool) Summary {
+	var s Summary
+	allExecuted := true
+	allPassed := true
+	for _, t := range tests {
+		req := required[t.CaseID]
+		if req {
+			s.Counts.Required++
+		}
+		switch t.Status {
+		case StatusPassed:
+			s.Counts.Executed++
+			s.Counts.Passed++
+		case StatusFailed:
+			s.Counts.Executed++
+			s.Counts.Failed++
+			if req {
+				allPassed = false
+			}
+		case StatusSkipped:
+			s.Counts.Skipped++
+			if req {
+				allExecuted = false
+			}
+		default:
+			s.Counts.Errors++
+			if req {
+				allExecuted = false
+			}
+		}
+	}
+	for id, req := range required {
+		if !req {
+			continue
+		}
+		found := false
+		for _, t := range tests {
+			if t.CaseID == id {
+				found = true
+			}
+		}
+		if !found {
+			allExecuted = false
+		}
+	}
+	s.ExecutedAllRequired = allExecuted
+	s.Passed = allExecuted && allPassed && s.Counts.Required > 0
+	return s
+}
+
+// DeterministicDigests computes the observations digest and the results digest.
+func DeterministicDigests(tests []TestResult) (obs, res string, err error) {
+	type obsRow struct {
+		Case string `json:"case"`
+		Obs  string `json:"obs"`
+	}
+	type resRow struct {
+		Case       string                    `json:"case"`
+		Status     string                    `json:"status"`
+		Assertions []observe.AssertionResult `json:"assertions"`
+	}
+	var o []obsRow
+	var r []resRow
+	for _, t := range tests {
+		o = append(o, obsRow{t.CaseID, t.ObservationDigest})
+		r = append(r, resRow{t.CaseID, t.Status, t.Assertions})
+	}
+	if obs, err = canon.DigestOf(o); err != nil {
+		return
+	}
+	res, err = canon.DigestOf(r)
+	return
+}
+
+// Sign serializes the record canonically and signs it with the runner key.
+func Sign(priv ed25519.PrivateKey, r *Record) (dsse.Envelope, error) {
+	b, err := canon.Canonical(r)
+	if err != nil {
+		return dsse.Envelope{}, err
+	}
+	return dsse.Sign(priv, PayloadType, b), nil
+}
+
+// Digest is the digest of the canonical record bytes.
+func (r *Record) Digest() (string, error) { return canon.DigestOf(r) }
+
+// VerifiedEvaluation is the ONLY object that may feed evidence signing. It is signed by the verifier, which is not the runner.
+type VerifiedEvaluation struct {
+	SchemaVersion       string  `json:"schema_version"`
+	Subject             Subject `json:"subject"`
+	RecordDigest        string  `json:"record_digest"`
+	SpecDigest          string  `json:"spec_digest"`
+	SuiteDigest         string  `json:"suite_digest"`
+	AuthorizationID     string  `json:"authorization_id"`
+	AuthorizationDigest string  `json:"authorization_digest"`
+	TaskID              string  `json:"task_id"`
+	RunID               string  `json:"run_id"`
+	RunnerKeyID         string  `json:"runner_key_id"`
+	RunnerIdentity      string  `json:"runner_identity"`
+	RunnerVersion       string  `json:"runner_version"`
+	RunnerDigest        string  `json:"runner_digest"`
+	HarnessDigest       string  `json:"harness_digest"`
+	IsolationBackend    string  `json:"isolation_backend"`
+	IsolationBridge     string  `json:"isolation_bridge"`
+	PolicyDigest        string  `json:"policy_digest"`
+	VerifierPolicy      string  `json:"verifier_policy_digest"`
+	ModelMode           string  `json:"model_mode"`
+	Counts              Counts  `json:"counts"`
+	CoverageSufficient  bool    `json:"coverage_sufficient"`
+	ExecutedAllRequired bool    `json:"executed_all_required"`
+	Passed              bool    `json:"passed"`
+	ObservationsDigest  string  `json:"observations_digest"`
+	ResultsDigest       string  `json:"results_digest"`
+	VerifiedAt          string  `json:"verified_at"`
+	ExpiresAt           string  `json:"expires_at"`
+	VerifierKeyID       string  `json:"verifier_key_id"`
+}
+
+// SignVerified signs a verified evaluation with the verifier key.
+func SignVerified(priv ed25519.PrivateKey, v VerifiedEvaluation) (dsse.Envelope, error) {
+	v.VerifierKeyID = dsse.KeyID(priv.Public().(ed25519.PublicKey))
+	b, err := canon.Canonical(v)
+	if err != nil {
+		return dsse.Envelope{}, err
+	}
+	return dsse.Sign(priv, VerifiedPayloadType, b), nil
+}
+
+// OpenVerified is the consumer side (skil, skgate): verify the envelope against trusted verifier keys and enforce the semantics. A consumer
+// MUST treat the result as positive only when Positive() is true.
+func OpenVerified(env dsse.Envelope, trusted map[string]ed25519.PublicKey, now time.Time) (*VerifiedEvaluation, error) {
+	payload, keyID, err := dsse.Verify(env, VerifiedPayloadType, trusted)
+	if err != nil {
+		return nil, err
+	}
+	var v VerifiedEvaluation
+	if err := canon.StrictDecode(payload, &v); err != nil {
+		return nil, err
+	}
+	if v.SchemaVersion != VerifiedSchema || v.VerifierKeyID != keyID {
+		return nil, errors.New("verified evaluation: schema or key id mismatch")
+	}
+	exp, err := time.Parse(time.RFC3339, v.ExpiresAt)
+	if err != nil || !now.Before(exp) {
+		return nil, fmt.Errorf("verified evaluation expired or malformed expires_at")
+	}
+	return &v, nil
+}
+
+// Positive is the only success predicate: complete AND sufficient coverage AND passed.
+func (v *VerifiedEvaluation) Positive() bool {
+	return v.ExecutedAllRequired && v.CoverageSufficient && v.Passed
+}
