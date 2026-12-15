@@ -121,6 +121,10 @@ type SkReceipt struct {
 	ExecutionID        string     `json:"execution_id"`
 	ArtifactDigest     string     `json:"artifact_digest"`
 	DecisionID         string     `json:"decision_id,omitempty"`
+	AuthorizationID    string     `json:"authorization_id,omitempty"`
+	RunID              string     `json:"run_id,omitempty"`
+	AttemptID          string     `json:"attempt_id,omitempty"`
+	Aborted            string     `json:"aborted,omitempty"`
 	PolicyDigest       string     `json:"policy_digest"`
 	WorkloadIdentity   *skIdent   `json:"workload_identity,omitempty"`
 	IsolationBackend   string     `json:"isolation_backend"`
@@ -156,8 +160,13 @@ func SignReceipt(priv ed25519.PrivateKey, r SkReceipt) ([]byte, error) {
 // VerifyReceipt checks a skrun receipt signature with the trusted runtime-receipt key.
 func VerifyReceipt(raw []byte, pub ed25519.PublicKey) (*SkReceipt, error) {
 	var r SkReceipt
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return nil, fmt.Errorf("receipt: %w", err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields() // a receipt member this mirror does not know means skrun changed: fail loudly instead of mis-verifying
+	if err := dec.Decode(&r); err != nil {
+		return nil, fmt.Errorf("receipt (skrun wire format drift?): %w", err)
+	}
+	if r.Aborted != "" {
+		return nil, fmt.Errorf("skrun aborted the run: %s", r.Aborted)
 	}
 	if r.Signature == "" || r.SignatureAlgorithm != "ed25519" {
 		return nil, errors.New("receipt is not signed")
@@ -227,9 +236,8 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 	if j.MaxMemoryMB > 0 {
 		script += fmt.Sprintf("ulimit -v %d || exit 97; ", j.MaxMemoryMB*1024)
 	}
-	if j.MaxPIDs > 0 {
-		script += fmt.Sprintf("ulimit -u %d || exit 97; ", j.MaxPIDs)
-	}
+	// Process count: POSIX sh has no portable RLIMIT_NPROC (dash: "ulimit: Illegal option -u"). A fork bomb is bounded by the timeout, by bubblewrap's
+	// pid namespace (--unshare-all with --die-with-parent: everything dies with the sandbox) and by the host's cgroup pids limit, not by MaxPIDs.
 	script += `printf '%s\n' "$1"; shift; exec "$@"`
 	var rb [6]byte
 	_, _ = rand.Read(rb[:])

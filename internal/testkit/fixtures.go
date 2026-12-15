@@ -62,7 +62,9 @@ except Exception as e:
     print('net:',e); sys.exit(5)
 " "$3" || exit 5; summary; echo done > out/result.txt`},
 	"memory": {"budget": `python3 -c 'b=bytearray(3*1024**3); b[::4096]=b"x"*len(b[::4096]); print("allocated")' || exit 7; summary`},
-	"fork":   {"budget": `f() { f | f & }; f; summary`},
+	"fork":   {"budget": `f() { f | f; }; f; summary`},
+	// fork-detached backgrounds the bomb and exits at once: contained by the pid namespace, but NOT observable by skeval (documented gap).
+	"fork-detached": {"budget": `f() { f | f & }; f; summary`},
 }
 
 const docText = "line one\nline two\nline three\n"

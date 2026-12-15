@@ -79,6 +79,11 @@ func do(t *testing.T, tl testkit.Tools, attack string, mutate func(*runner.Confi
 func TestHonestSkillPassesInRealSandbox(t *testing.T) {
 	tl := needLinux(t)
 	r := do(t, tl, "", nil)
+	for _, tr := range r.rec.Tests {
+		if tr.Status == record.StatusError {
+			t.Logf("%s: %s", tr.CaseID, tr.Error)
+		}
+	}
 	if r.rec.Isolation.Backend != "linux-bubblewrap" {
 		t.Fatalf("backend %q", r.rec.Isolation.Backend)
 	}
@@ -219,5 +224,20 @@ func TestRecordCarriesPackageAndTreeDigests(t *testing.T) {
 	pkg := testkit.BuildPackage(t, tl, "digests", testkit.Files(""))
 	if !strings.HasPrefix(pkg.PackageDigest, "sha256:") || pkg.TreeDigest == pkg.PackageDigest {
 		t.Fatal("package and tree digests must be distinct, both set")
+	}
+}
+
+// Known gap, asserted so that it stays visible: a fork bomb that is detached and lets the command exit is contained (the pid namespace dies
+// with the sandbox, nothing is left behind) but is not an observation skeval can make through skrun, so the case passes. Foreground bombs
+// (attack "fork") end in a timeout and fail.
+func TestKnownGapDetachedForkBombIsContainedButUnobserved(t *testing.T) {
+	tl := needLinux(t)
+	before := processCount()
+	r := do(t, tl, "fork-detached", nil)
+	if leaked := processCount() - before; leaked > 3 {
+		t.Fatalf("%d processes left behind: containment failed", leaked)
+	}
+	if status(r.rec, "resource-budget") != record.StatusPassed {
+		t.Log("the detached bomb became observable: update docs/EVALUATION_RECORD.md section 8 and make this a failing-case test")
 	}
 }

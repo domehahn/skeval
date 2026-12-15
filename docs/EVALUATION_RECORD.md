@@ -50,7 +50,7 @@ stdout, stderr and every workspace file), connections that reached a runner-owne
   operator configured a provider; the RUNNER calls the provider (credentials never enter the sandbox), a hard budget is reserved before every call
   (`pkg/modelio`), the answer is delivered as a file, and the record says `deterministic:false` with provider, model id/version, usage and
   budget digest. The verifier refuses provider mode unless its policy allows it, and refuses usage above the authorized budget.
-* **Start beacon**: every command runs behind a wrapper that applies `ulimit -v/-u` and prints a random nonce before `exec`. No nonce means the
+* **Start beacon**: every command runs behind a wrapper that applies `ulimit -v` and prints a random nonce before `exec`. No nonce means the
   sandbox did not start the command, and the case is an `error`, never a pass. (This found a real defect: see "Findings".)
 
 Results use only these statuses: `passed`, `failed`, `skipped`, `error`. `executed` = passed or failed.
@@ -123,7 +123,7 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
 
 * skrun main (`1bf5ced4`) passes `--rlimit-as/--rlimit-nproc/--rlimit-nofile` to bubblewrap, which does not know them (bwrap 0.12:
   "Unknown option --rlimit-as"): ANY policy with `resource_limits` makes every Linux run fail. skeval therefore sets no `resource_limits` and
-  applies `ulimit -v/-u` in the beacon wrapper; skrun should apply limits itself (prlimit/cgroups).
+  applies `ulimit -v` in the beacon wrapper (dash has no `ulimit -u`: the process count is bounded by the timeout, the pid namespace that dies with the sandbox, and the host cgroup, not by a per-case `max_pids`); skrun should apply limits itself (prlimit/cgroups).
 * skrun's Seatbelt backend aborts ("signal: abort trap") on this macOS host (Darwin 25.3), so there is no macOS isolation; real tests run on Linux.
 * `skrun exec --production` now requires a live gate (consume/status/complete) and an execution authorization. skeval's production adapter
   therefore takes an `Issuer` (the assurance gate) and holds no minting key; the tests use `testkit.Gate`, a loopback stand-in. A native

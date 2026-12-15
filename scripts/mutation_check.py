@@ -43,8 +43,9 @@ M = [
     ("sandbox: receipt artifact/policy binding not checked", "pkg/sandbox/skrun.go", "if rc.ArtifactDigest != j.ArtifactDigest || rc.PolicyDigest != polDigest {", "if false {", "./pkg/sandbox", False),
     ("sandbox: insecure backend accepted", "pkg/sandbox/skrun.go", 'if rc.IsolationBackend == "" || rc.IsolationBackend == "process-dev" {', "if false {", "./pkg/sandbox", False),
     ("sandbox: production environment accepted", "pkg/sandbox/skrun.go", 'if !strings.HasPrefix(s.Environment, "assurance-") {', "if false {", "./pkg/sandbox", False),
-    ("sandbox: network allowed in authorized policy", "pkg/sandbox/skrun.go", "if p.Policy.AllowNetwork ||", "if false ||", "./e2e", True),
-    ("gate stub: sandbox allows network", "internal/testkit/gate.go", "AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "AllowNetwork: true, AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "./e2e", True),
+    # combined: the gate authorizes network AND the adapter does not refuse it; only the real sandbox + listener observation can notice
+    ("network enabled end to end (gate grants it, adapter does not refuse)", [("internal/testkit/gate.go", "AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "AllowNetwork: true, AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds"), ("pkg/sandbox/skrun.go", "if p.Policy.AllowNetwork ||", "if false ||")], None, None, "./e2e", True),
+    ("gate grants network (adapter refuses the policy)", "internal/testkit/gate.go", "AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "AllowNetwork: true, AllowWorkspaceWrite: r.WorkspaceWrite, TimeoutSeconds", "./e2e", True),
     ("wrapper: memory limit not applied", "pkg/sandbox/skrun.go", 'script += fmt.Sprintf("ulimit -v %d || exit 97; ", j.MaxMemoryMB*1024)', "", "./e2e", True),
 ]
 
@@ -66,18 +67,24 @@ def main():
             print(f"SKIP     {name}  (needs --linux)")
             skipped += 1
             continue
-        path = ROOT / f
-        orig = path.read_bytes()
-        text = orig.decode()
-        if text.count(old) != 1:
-            print(f"BROKEN   {name}: pattern occurs {text.count(old)} times in {f}")
+        edits = f if isinstance(f, list) else [(f, old, new)]
+        saved = {}
+        broken = False
+        for ef, eo, _ in edits:
+            saved[ef] = (ROOT / ef).read_bytes()
+            if saved[ef].decode().count(eo) != 1:
+                print(f"BROKEN   {name}: pattern occurs {saved[ef].decode().count(eo)} times in {ef}")
+                broken = True
+        if broken:
             survived += 1
             continue
         try:
-            path.write_text(text.replace(old, new))
+            for ef, eo, en in edits:
+                (ROOT / ef).write_text((ROOT / ef).read_text().replace(eo, en))
             rc, tail = run(sel, linux_only)
         finally:
-            path.write_bytes(orig)
+            for ef, b in saved.items():
+                (ROOT / ef).write_bytes(b)
         if rc != 0:
             print(f"KILLED   {name}")
             killed += 1
