@@ -21,6 +21,9 @@ import (
 // only by e2e tests against skrun. The default verifier policy does not accept this backend.
 const FakeBackend = "fake-test"
 
+// BridgeFake is what the fake reports as its bridge: not native, so the verifier refuses it unless a unit test explicitly allows non-native mode.
+const BridgeFake = "fake-test"
+
 type Fake struct {
 	ReceiptKey ed25519.PrivateKey
 	// Hook lets a test alter the result (e.g. simulate a misbehaving sandbox) before the receipt is signed.
@@ -28,6 +31,7 @@ type Fake struct {
 }
 
 func (f *Fake) Name() string                         { return "fake" }
+func (f *Fake) Bridge() string                       { return BridgeFake }
 func (f *Fake) Paths(j sandbox.Job) (string, string) { return j.ArtifactDir, j.Workspace }
 func sum(b []byte) string                            { h := sha256.Sum256(b); return "sha256:" + hex.EncodeToString(h[:]) }
 
@@ -43,7 +47,7 @@ func (f *Fake) Run(ctx context.Context, j sandbox.Job) (*sandbox.Result, error) 
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	start := time.Now()
 	err := cmd.Run()
-	res := &sandbox.Result{Backend: FakeBackend, Bridge: sandbox.BridgeProductionEnvelope, Duration: time.Since(start)}
+	res := &sandbox.Result{Backend: FakeBackend, Bridge: BridgeFake, Duration: time.Since(start)}
 	if ee, ok := err.(*exec.ExitError); ok {
 		res.ExitCode = ee.ExitCode()
 	}

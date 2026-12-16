@@ -1,0 +1,4 @@
+# Linux image for the supply-chain end-to-end test: Go (builds skil with cgo, skrun, skgate, skeval), bubblewrap (skrun's sandbox), util-linux (prlimit: skrun's
+# resource limits), python3 (attack fixtures). The container needs seccomp/apparmor unconfined and SYS_ADMIN so that bubblewrap can create namespaces.
+FROM golang:latest
+RUN apt-get update -qq && apt-get install -y -qq bubblewrap python3 util-linux procps >/dev/null 2>&1 && bwrap --version && prlimit --version | head -1

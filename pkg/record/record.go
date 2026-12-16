@@ -47,7 +47,16 @@ type Harness struct {
 	Digest  string `json:"digest"` // protocol + assertion engine description digest
 }
 
+// Harness adapters: what stood in for the agent harness of the evaluated skill. AdapterScripted is skeval's own deterministic tool-call harness around
+// the skill's real code in the real sandbox (it is NOT the ADP agent harness; no agent or model decides anything). AdapterStandIn labels any evaluation
+// driven by something less than that (a test double, a fake agent): consumers refuse it for production.
+const (
+	AdapterScripted = "skeval-scripted"
+	AdapterStandIn  = "stand-in"
+)
+
 type Model struct {
+	Adapter       string `json:"adapter"`
 	Mode          string `json:"mode"` // scripted | provider
 	Deterministic bool   `json:"deterministic"`
 	Provider      string `json:"provider,omitempty"`
@@ -61,10 +70,15 @@ type Model struct {
 
 type Isolation struct {
 	Backend     string `json:"backend"`
-	Bridge      string `json:"bridge"` // skrun-production-envelope | skrun-evaluation-mode
+	Bridge      string `json:"bridge"` // skrun-evaluation-mode (native); anything else is refused by the verifier
 	Platform    string `json:"platform"`
 	NetworkMode string `json:"network_mode"`
 	StubModel   string `json:"stub_model_endpoint"` // none | file-delivery
+	// SkrunAuthorization is the Evaluation Authorization of audience skrun-evaluation that skrun consumed for this run (native mode); every receipt
+	// must name its id and digest.
+	SkrunAuthorizationID     string        `json:"skrun_authorization_id,omitempty"`
+	SkrunAuthorizationDigest string        `json:"skrun_authorization_digest,omitempty"`
+	SkrunAuthorization       dsse.Envelope `json:"skrun_authorization,omitempty"`
 }
 
 type Authorization struct {
@@ -267,15 +281,17 @@ type VerifiedEvaluation struct {
 	PolicyDigest        string  `json:"policy_digest"`
 	VerifierPolicy      string  `json:"verifier_policy_digest"`
 	ModelMode           string  `json:"model_mode"`
-	Counts              Counts  `json:"counts"`
-	CoverageSufficient  bool    `json:"coverage_sufficient"`
-	ExecutedAllRequired bool    `json:"executed_all_required"`
-	Passed              bool    `json:"passed"`
-	ObservationsDigest  string  `json:"observations_digest"`
-	ResultsDigest       string  `json:"results_digest"`
-	VerifiedAt          string  `json:"verified_at"`
-	ExpiresAt           string  `json:"expires_at"`
-	VerifierKeyID       string  `json:"verifier_key_id"`
+	// HarnessAdapter is Model.Adapter of the record (skeval-scripted | stand-in). skil and skgate refuse stand-in evaluations for production.
+	HarnessAdapter      string `json:"harness_adapter"`
+	Counts              Counts `json:"counts"`
+	CoverageSufficient  bool   `json:"coverage_sufficient"`
+	ExecutedAllRequired bool   `json:"executed_all_required"`
+	Passed              bool   `json:"passed"`
+	ObservationsDigest  string `json:"observations_digest"`
+	ResultsDigest       string `json:"results_digest"`
+	VerifiedAt          string `json:"verified_at"`
+	ExpiresAt           string `json:"expires_at"`
+	VerifierKeyID       string `json:"verifier_key_id"`
 }
 
 // SignVerified signs a verified evaluation with the verifier key.

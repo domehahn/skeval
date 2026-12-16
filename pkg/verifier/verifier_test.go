@@ -229,8 +229,19 @@ func TestOptionalCasesDoNotCountAsCoverage(t *testing.T) {
 
 func TestFakeIsolationIsNotAcceptedByTheDefaultPolicy(t *testing.T) {
 	f := newFixture(t, "")
+	// the default policy requires skrun's native evaluation mode: a record of any other bridge is refused before anything else
 	_, err := verifier.Verify(verifier.Input{Envelope: *f.env, Spec: f.s, Trust: f.k.Roots(t), Policy: verifier.DefaultPolicy(testkit.Environment),
 		VerifierKey: f.k.Verifier, Now: time.Now()})
+	if err == nil || !strings.Contains(err.Error(), "native evaluation mode") {
+		t.Fatalf("got %v", err)
+	}
+	if !verifier.DefaultPolicy(testkit.Environment).AllowNonNativeEvaluationMode == false {
+		t.Fatal("native mode must be required by default")
+	}
+	// even where non-native mode is allowed (unit tests), the isolation backend must still be an accepted one
+	p := verifier.DefaultPolicy(testkit.Environment)
+	p.AllowNonNativeEvaluationMode = true
+	_, err = verifier.Verify(verifier.Input{Envelope: *f.env, Spec: f.s, Trust: f.k.Roots(t), Policy: p, VerifierKey: f.k.Verifier, Now: time.Now()})
 	if err == nil || !strings.Contains(err.Error(), "isolation backend") {
 		t.Fatalf("got %v", err)
 	}

@@ -34,16 +34,18 @@ type Coverage struct {
 
 // Policy is the verifier's own requirement set. It is NOT taken from the record or the spec.
 type Policy struct {
-	Environment                 string     `json:"environment"` // assurance-* environment the authorization must name
-	RequiredCoverage            []Coverage `json:"required_coverage"`
-	RequireReceipts             bool       `json:"require_receipts"`
-	RequireNativeEvaluationMode bool       `json:"require_native_evaluation_mode"`
-	AllowProviderModel          bool       `json:"allow_provider_model"`
-	AllowedBackends             []string   `json:"allowed_isolation_backends"`
-	AllowedRunnerDigests        []string   `json:"allowed_runner_digests,omitempty"`
-	AllowedHarnessDigests       []string   `json:"allowed_harness_digests,omitempty"`
-	MaxRecordAgeSeconds         int        `json:"max_record_age_seconds"`
-	VerifiedLifetimeSeconds     int        `json:"verified_lifetime_seconds"`
+	Environment      string     `json:"environment"` // assurance-* environment the authorization must name
+	RequiredCoverage []Coverage `json:"required_coverage"`
+	RequireReceipts  bool       `json:"require_receipts"`
+	// AllowNonNativeEvaluationMode is for unit tests with a fake sandbox only. By default (false) a record is accepted only if it ran through skrun's
+	// native evaluation mode: bridge skrun-evaluation-mode, and every receipt is an evaluation receipt bound to the skrun authorization of the record.
+	AllowNonNativeEvaluationMode bool     `json:"allow_non_native_evaluation_mode"`
+	AllowProviderModel           bool     `json:"allow_provider_model"`
+	AllowedBackends              []string `json:"allowed_isolation_backends"`
+	AllowedRunnerDigests         []string `json:"allowed_runner_digests,omitempty"`
+	AllowedHarnessDigests        []string `json:"allowed_harness_digests,omitempty"`
+	MaxRecordAgeSeconds          int      `json:"max_record_age_seconds"`
+	VerifiedLifetimeSeconds      int      `json:"verified_lifetime_seconds"`
 }
 
 // DefaultPolicy requires at least one required, executed case in every baseline area.
@@ -149,8 +151,8 @@ func Verify(in Input) (*Result, error) {
 	if len(in.Policy.AllowedRunnerDigests) > 0 && !allowed(rec.Runner.Digest, in.Policy.AllowedRunnerDigests) {
 		return nil, refuse("runner digest %s is not accepted", rec.Runner.Digest)
 	}
-	if in.Policy.RequireNativeEvaluationMode && rec.Isolation.Bridge != "skrun-evaluation-mode" {
-		return nil, refuse("policy requires skrun's native evaluation mode, record used %q", rec.Isolation.Bridge)
+	if !in.Policy.AllowNonNativeEvaluationMode && rec.Isolation.Bridge != sandbox.BridgeNative {
+		return nil, refuse("only skrun's native evaluation mode is accepted, the record used %q", rec.Isolation.Bridge)
 	}
 	if rec.Summary.Counts.Executed > 0 && !allowed(rec.Isolation.Backend, in.Policy.AllowedBackends) {
 		return nil, refuse("isolation backend %q is not accepted by the verifier policy", rec.Isolation.Backend)
@@ -176,8 +178,28 @@ func Verify(in Input) (*Result, error) {
 		ea.Payload.RunID != rec.Authorization.RunID || ea.Payload.KeyID != rec.Authorization.IssuerID {
 		return nil, refuse("record authorization fields disagree with the signed authorization")
 	}
+	if !in.Policy.AllowNonNativeEvaluationMode {
+		sea, err := evalauth.Verify(rec.Isolation.SkrunAuthorization, evalauth.Expectation{
+			Environment: in.Policy.Environment, Audience: evalauth.AudienceSkrun, ArtifactDigest: rec.Subject.TreeDigest, SpecDigest: specDigest,
+			SuiteDigest: suiteDigest, RunnerKeyID: rec.Runner.KeyID, Now: start, Trusted: in.Trust.Keys(trust.PurposeAuthorizer),
+		})
+		if err != nil {
+			return nil, refuse("skrun authorization: %v", err)
+		}
+		if sea.Digest != rec.Isolation.SkrunAuthorizationDigest || sea.Payload.AuthorizationID != rec.Isolation.SkrunAuthorizationID ||
+			sea.Payload.TaskID != ea.Payload.TaskID || sea.Payload.RunID != ea.Payload.RunID || sea.Payload.KeyID != ea.Payload.KeyID ||
+			sea.Payload.AuthorizationID == ea.Payload.AuthorizationID || !reflect.DeepEqual(sea.Payload.Capabilities, ea.Payload.Capabilities) {
+			return nil, refuse("the skrun authorization is not the twin of the runner authorization")
+		}
+		if n := len(rec.Tests); n > ea.Payload.Capabilities.Limits.MaxExecutions {
+			return nil, refuse("%d cases exceed the %d executions the authorization pays for", n, ea.Payload.Capabilities.Limits.MaxExecutions)
+		}
+	}
 	if ea.Payload.PackageDigest != "" && rec.Subject.PackageDigest != "" && ea.Payload.PackageDigest != rec.Subject.PackageDigest {
 		return nil, refuse("package digest disagrees with the authorization")
+	}
+	if rec.Model.Adapter != record.AdapterScripted && rec.Model.Adapter != record.AdapterStandIn {
+		return nil, refuse("the record does not name a known harness adapter (%q)", rec.Model.Adapter)
 	}
 	if rec.Model.Mode == "provider" {
 		c := ea.Payload.Capabilities
@@ -245,7 +267,7 @@ func Verify(in Input) (*Result, error) {
 		AuthorizationID: ea.Payload.AuthorizationID, AuthorizationDigest: ea.Digest, TaskID: ea.Payload.TaskID, RunID: ea.Payload.RunID,
 		RunnerKeyID: rec.Runner.KeyID, RunnerIdentity: rec.Runner.Identity, RunnerVersion: rec.Runner.Version, RunnerDigest: rec.Runner.Digest,
 		HarnessDigest: rec.Harness.Digest, IsolationBackend: rec.Isolation.Backend, IsolationBridge: rec.Isolation.Bridge, PolicyDigest: rec.PolicyDigest,
-		VerifierPolicy: polD, ModelMode: rec.Model.Mode, Counts: sum.Counts, CoverageSufficient: coverage,
+		VerifierPolicy: polD, ModelMode: rec.Model.Mode, HarnessAdapter: rec.Model.Adapter, Counts: sum.Counts, CoverageSufficient: coverage,
 		ExecutedAllRequired: sum.ExecutedAllRequired, Passed: sum.Passed && coverage,
 		ObservationsDigest: rec.ObservationsDigest, ResultsDigest: rec.ResultsDigest,
 		VerifiedAt: in.Now.UTC().Format(time.RFC3339), ExpiresAt: in.Now.UTC().Add(life).Format(time.RFC3339),
@@ -420,6 +442,29 @@ func verifyReceipt(rec *record.Record, t *record.TestResult, o *observe.Observat
 	}
 	if rc.ArtifactDigest != rec.Subject.TreeDigest || rc.PolicyDigest != t.PolicyDigest || rc.ExecutionID != t.Execution.ID {
 		return errors.New("receipt is bound to another artifact, policy or execution")
+	}
+	if !in.Policy.AllowNonNativeEvaluationMode {
+		if rc.Mode != "evaluation" || rc.EvaluationAuthorizationID != rec.Isolation.SkrunAuthorizationID || rc.EvaluationAuthorizationDigest != rec.Isolation.SkrunAuthorizationDigest {
+			return errors.New("receipt is not an evaluation receipt bound to the skrun authorization of the record")
+		}
+		if rc.ExecutableSHA256 == "" || rc.ExecutablePath == "" {
+			return errors.New("receipt does not name the executable skrun started")
+		}
+		// Independent observation: the workspace changes skrun saw (its own before/after snapshot, outside the sandbox) must be exactly the ones the
+		// runner recorded. A runner that hides or invents a write is caught by the other observer.
+		want := map[string]bool{}
+		for _, w := range rc.ObservedWrites {
+			want[w.Op+" "+w.Path] = true
+		}
+		got := map[string]bool{}
+		for _, f := range o.FilesWritten {
+			got[f.Change+" "+f.Path] = true
+		}
+		if !reflect.DeepEqual(want, got) {
+			return fmt.Errorf("workspace writes recorded by the runner differ from the ones skrun observed (skrun %v, runner %v)", want, got)
+		}
+	} else if rc.Mode == "evaluation" && rc.EvaluationAuthorizationID != rec.Isolation.SkrunAuthorizationID {
+		return errors.New("receipt names another evaluation authorization")
 	}
 	if rc.IsolationBackend != o.Isolation || rc.IsolationBackend != rec.Isolation.Backend || !allowed(rc.IsolationBackend, in.Policy.AllowedBackends) {
 		return errors.New("receipt isolation backend differs from the record or is not accepted")

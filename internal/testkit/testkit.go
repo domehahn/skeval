@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -144,7 +145,8 @@ type AuthOpts struct {
 
 func Caps() evalauth.Capabilities {
 	return evalauth.Capabilities{Network: "none", Secrets: []string{}, WorkspaceWrite: true, Model: "scripted",
-		Limits: evalauth.Limits{TimeoutSeconds: 30, MaxMemoryMB: 1024, MaxPIDs: 256, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 30}}
+		Executables: []evalauth.ExecutablePin{{Name: "sh", SHA256: "sha256:" + strings.Repeat("0", 64)}},
+		Limits:      evalauth.Limits{TimeoutSeconds: 30, MaxMemoryMB: 1024, MaxPIDs: 256, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 30, MaxExecutions: 64}}
 }
 
 func MintAuth(t testing.TB, k *Keys, pkg *Package, s *spec.Spec, o AuthOpts) dsse.Envelope {
@@ -173,16 +175,39 @@ func MintAuth(t testing.TB, k *Keys, pkg *Package, s *spec.Spec, o AuthOpts) dss
 	return env
 }
 
-// Run executes spec against pkg with a real skrun sandbox and returns the record and the signed envelope.
+// MintTwin returns the Evaluation Authorization of audience skrun-evaluation that belongs to auth (the one of audience skeval-runner): same task, run, artifact,
+// spec, suite, runner, capabilities and issuer key, another authorization id.
+func MintTwin(t testing.TB, k *Keys, auth dsse.Envelope) dsse.Envelope {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(auth.Payload)
+	if err != nil {
+		return dsse.Envelope{}
+	}
+	var p evalauth.Payload
+	if err := canon.StrictDecode(raw, &p); err != nil {
+		return dsse.Envelope{}
+	}
+	p.AuthorizationID, p.Audience = evalauth.NewID(), evalauth.AudienceSkrun
+	env, err := evalauth.Sign(k.Authorizer, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+// Run executes spec against pkg with a real skrun sandbox (native `exec --evaluation`) and returns the record and the signed envelope.
 func Run(t testing.TB, tl Tools, k *Keys, pkg *Package, s *spec.Spec, auth dsse.Envelope, mutate func(*runner.Config)) (*record.Record, *dsse.Envelope, error) {
 	t.Helper()
+	keyFile := filepath.Join(t.TempDir(), "authorizer.pub")
+	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(pub(k.Authorizer))), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &runner.Config{
-		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, Authorization: auth, Trust: k.Roots(t), Environment: Environment,
+		Spec: s, ArtifactDir: pkg.TreeDir, PackageDigest: pkg.PackageDigest, Authorization: auth, SkrunAuthorization: MintTwin(t, k, auth), Trust: k.Roots(t), Environment: Environment,
 		ReplayDir: t.TempDir(), RunnerKey: k.Runner, WorkRoot: t.TempDir(), CanaryRoot: t.TempDir(),
 	}
-	gate := NewGate(t, k.Assurance, Environment)
-	cfg.Sandbox = &sandbox.Skrun{Bin: tl.Skrun, Environment: Environment, Issuer: gate, GateURL: gate.URL(), GateToken: gate.Token, KeySetFile: gate.KeySetFile(t),
-		ReceiptKey: k.Receipt, ControlDir: t.TempDir()}
+	cfg.Sandbox = &sandbox.Skrun{Bin: tl.Skrun, Environment: Environment, ReceiptKey: k.Receipt, ControlDir: t.TempDir(), ReplayDir: t.TempDir(),
+		AuthorizerKeyFile: keyFile, RunnerKeyID: dsse.KeyID(pub(k.Runner))}
 	if mutate != nil {
 		mutate(cfg)
 	}

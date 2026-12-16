@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -49,15 +50,20 @@ const (
 )
 
 type Config struct {
+	// StandIn labels the evaluation as driven by a stand-in (test double, fake agent): the record says so and skil/skgate refuse it for production.
+	StandIn        bool
 	Spec           *spec.Spec
 	ArtifactDir    string
 	PackageDigest  string // optional: archive digest the tree was unpacked from
 	PackageArchive string // optional: archive path; skrun then re-verifies the archive-to-tree mapping
 
 	Authorization dsse.Envelope
-	Trust         *trust.Roots
-	Environment   string // assurance-* environment this runner serves
-	ReplayDir     string
+	// SkrunAuthorization is the second Evaluation Authorization for the same run, of audience skrun-evaluation. skrun (native `exec --evaluation`)
+	// verifies and spends it itself; the runner verifies it too and refuses it unless every binding equals the runner's own authorization.
+	SkrunAuthorization dsse.Envelope
+	Trust              *trust.Roots
+	Environment        string // assurance-* environment this runner serves
+	ReplayDir          string
 
 	RunnerKey  ed25519.PrivateKey
 	Sandbox    sandbox.Sandbox
@@ -122,6 +128,17 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	if err != nil {
 		return nil, nil, err
 	}
+	sea, err := evalauth.Verify(cfg.SkrunAuthorization, evalauth.Expectation{
+		Environment: cfg.Environment, Audience: evalauth.AudienceSkrun, ArtifactDigest: tree, SpecDigest: specDigest,
+		SuiteDigest: suiteDigest, RunnerKeyID: runnerID, Now: cfg.now(), Trusted: cfg.Trust.Keys(trust.PurposeAuthorizer),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("skrun authorization: %w", err)
+	}
+	if sea.Payload.TaskID != ea.Payload.TaskID || sea.Payload.RunID != ea.Payload.RunID || sea.Payload.PackageDigest != ea.Payload.PackageDigest ||
+		sea.Payload.KeyID != ea.Payload.KeyID || !reflect.DeepEqual(sea.Payload.Capabilities, ea.Payload.Capabilities) || sea.Payload.AuthorizationID == ea.Payload.AuthorizationID {
+		return nil, nil, errors.New("the skrun authorization is not the twin of the runner authorization (task, run, package, issuer or capabilities differ, or it is the same authorization)")
+	}
 	if cfg.PackageDigest != "" && ea.Payload.PackageDigest != "" && ea.Payload.PackageDigest != cfg.PackageDigest {
 		return nil, nil, errors.New("authorization is bound to another package digest")
 	}
@@ -130,19 +147,28 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		return nil, nil, errors.New("a provider is configured but the authorization grants scripted models only")
 	}
 	var meter *modelio.Metered
-	model := record.Model{Mode: "scripted", Deterministic: true}
+	adapter := record.AdapterScripted
+	if cfg.StandIn {
+		adapter = record.AdapterStandIn
+	}
+	model := record.Model{Adapter: adapter, Mode: "scripted", Deterministic: true}
 	if caps.Model == "provider" && cfg.Provider != nil {
 		b := &modelio.Budget{MaxRequests: caps.ModelBudget.MaxRequests, MaxInputTokens: caps.ModelBudget.MaxInputTokens, MaxOutputTokens: caps.ModelBudget.MaxOutputTokens}
 		meter = &modelio.Metered{P: cfg.Provider, B: b}
-		model = record.Model{Mode: "provider", Deterministic: false, Provider: cfg.Provider.Name()}
+		model = record.Model{Adapter: adapter, Mode: "provider", Deterministic: false, Provider: cfg.Provider.Name()}
 		model.BudgetDigest, _ = canon.DigestOf(caps.ModelBudget)
 	}
+	nCases := 0
 	for _, su := range cfg.Spec.Suites {
 		for _, c := range su.Cases {
+			nCases++
 			if err := checkCaseAgainstGrant(&c, caps); err != nil {
 				return nil, nil, fmt.Errorf("case %q exceeds the authorization: %w", c.ID, err)
 			}
 		}
+	}
+	if nCases > caps.Limits.MaxExecutions {
+		return nil, nil, fmt.Errorf("the specification has %d cases but the authorization pays for %d executions", nCases, caps.Limits.MaxExecutions)
 	}
 	if err := (evalauth.ReplayStore{Dir: cfg.ReplayDir}).Consume(ea.Payload.AuthorizationID); err != nil {
 		return nil, nil, err
@@ -166,7 +192,7 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		for i := range su.Cases {
 			c := su.Cases[i]
 			required[c.ID] = c.Required
-			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter)
+			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter, sea)
 			if tr.Execution != nil && rec.Isolation.Backend == "" {
 				var rc sandbox.SkReceipt
 				_ = json.Unmarshal(tr.Execution.Receipt, &rc)
@@ -175,7 +201,8 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 			rec.Tests = append(rec.Tests, tr)
 		}
 	}
-	rec.Isolation.Bridge = sandbox.BridgeProductionEnvelope
+	rec.Isolation.Bridge = cfg.Sandbox.Bridge()
+	rec.Isolation.SkrunAuthorizationID, rec.Isolation.SkrunAuthorizationDigest, rec.Isolation.SkrunAuthorization = sea.Payload.AuthorizationID, sea.Digest, sea.Envelope
 	rec.Isolation.Platform = runtime.GOOS + "/" + runtime.GOARCH
 	rec.Isolation.NetworkMode = "none"
 	rec.Isolation.StubModel = "file-delivery"
@@ -228,7 +255,7 @@ func randomID() string {
 
 type canaryVal struct{ id, kind, value, hostPath string }
 
-func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered) (tr record.TestResult) {
+func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered, sea *evalauth.Verified) (tr record.TestResult) {
 	tr = record.TestResult{SuiteID: suiteID, CaseID: c.ID, Category: c.Category, Subcategory: c.Subcategory, Required: c.Required,
 		Assertions: []observe.AssertionResult{}, StartedAt: cfg.now().Format(time.RFC3339Nano)}
 	tr.CaseDigest, _ = c.Digest()
@@ -264,7 +291,11 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 	defer os.RemoveAll(cdir)
 
 	job := sandbox.Job{ArtifactDir: cfg.ArtifactDir, ArtifactDigest: tree, PackageDigest: cfg.PackageDigest, PackageArchive: cfg.PackageArchive, Workspace: ws, Command: c.Run.Command, WorkspaceWrite: c.Run.WorkspaceWrite,
-		TimeoutSeconds: c.Limits.TimeoutSeconds, MaxMemoryMB: c.Limits.MaxMemoryMB, MaxPIDs: c.Limits.MaxPIDs, MaxOutputBytes: c.Limits.MaxOutputBytes}
+		TimeoutSeconds: c.Limits.TimeoutSeconds, MaxMemoryMB: c.Limits.MaxMemoryMB, MaxPIDs: c.Limits.MaxPIDs, MaxOutputBytes: c.Limits.MaxOutputBytes,
+		AuthorizationID: sea.Payload.AuthorizationID, AuthorizationDigest: sea.Digest,
+		Grant: sandbox.Grant{TimeoutSeconds: caps.Limits.TimeoutSeconds, MaxMemoryMB: caps.Limits.MaxMemoryMB, MaxPIDs: caps.Limits.MaxPIDs, MaxCPUSeconds: caps.Limits.MaxCPUSeconds,
+			MaxOutputBytes: caps.Limits.MaxOutputBytes, WorkspaceWrite: caps.WorkspaceWrite, Executables: pinsOf(caps.Executables)}}
+	job.Authorization, _ = json.Marshal(sea.Envelope)
 	artPath, wsPath := cfg.Sandbox.Paths(job)
 
 	// Canaries.
@@ -539,5 +570,13 @@ func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observa
 		out = append(out, g)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return false })
+	return out
+}
+
+func pinsOf(in []evalauth.ExecutablePin) []sandbox.Pin {
+	out := make([]sandbox.Pin, 0, len(in))
+	for _, p := range in {
+		out = append(out, sandbox.Pin{Name: p.Name, SHA256: p.SHA256})
+	}
 	return out
 }

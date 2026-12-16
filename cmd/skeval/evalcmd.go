@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,8 +9,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,23 +99,23 @@ func handleRun(args []string) error {
 	specPath := fs.String("spec", "", "evaluation specification (json)")
 	art := fs.String("artifact-dir", "", "unpacked artifact tree")
 	pkg := fs.String("package", "", "package archive the tree was unpacked from (optional; skrun re-verifies the mapping)")
-	authPath := fs.String("authorization", "", "evaluation authorization (DSSE json)")
+	authPath := fs.String("authorization", "", "evaluation authorization of audience skeval-runner (DSSE json)")
+	skrunAuthPath := fs.String("skrun-authorization", "", "twin evaluation authorization of audience skrun-evaluation (DSSE json); skrun verifies and spends it per case")
 	trustPath := fs.String("trust", "", "trust roots")
 	keyPath := fs.String("runner-key", "", "runner private key file (0600)")
 	env := fs.String("environment", "", "assurance-* environment")
-	replay := fs.String("replay-dir", "", "directory that records consumed authorization ids")
+	standIn := fs.Bool("stand-in", false, "label the evaluation as driven by a stand-in (test double, fake agent); skil and skgate refuse such evaluations for production")
+	replay := fs.String("replay-dir", "", "directory that records consumed authorization ids (the runner's ledger)")
+	skrunReplay := fs.String("skrun-replay-dir", "", "skrun's own single-use ledger (--evaluation-replay-dir)")
+	authorizerKey := fs.String("authorizer-key-file", "", "evaluation-authorizer public key file (hex or key set) skrun verifies the authorization with")
 	out := fs.String("out", "evaluation-record.dsse.json", "signed record output")
-	skrunBin := fs.String("skrun", "skrun", "skrun binary")
-	issuerURL := fs.String("issuer-url", "", "assurance gate endpoint that issues the skgate execution authorization for one run (POST IssueRequest json -> {\"signed_authorization\":...})")
-	gateURL := fs.String("gate-url", "", "assurance gate base url skrun consumes at")
-	tokenFile := fs.String("gate-token-file", "", "gate bearer token file")
-	gateKeys := fs.String("gate-keys", "", "gate public key / key set file given to skrun")
+	skrunBin := fs.String("skrun", "skrun", "skrun binary (must support `exec --evaluation`)")
 	receiptKey := fs.String("receipt-key", "", "skrun receipt signing key file (hex 64-byte, 0600); its public key must be a runtime-receipt root")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	for name, v := range map[string]string{"spec": *specPath, "artifact-dir": *art, "authorization": *authPath, "trust": *trustPath, "runner-key": *keyPath,
-		"environment": *env, "replay-dir": *replay, "issuer-url": *issuerURL, "gate-url": *gateURL, "gate-token-file": *tokenFile, "gate-keys": *gateKeys, "receipt-key": *receiptKey} {
+	for name, v := range map[string]string{"spec": *specPath, "artifact-dir": *art, "authorization": *authPath, "skrun-authorization": *skrunAuthPath, "trust": *trustPath, "runner-key": *keyPath,
+		"environment": *env, "replay-dir": *replay, "skrun-replay-dir": *skrunReplay, "authorizer-key-file": *authorizerKey, "receipt-key": *receiptKey} {
 		if v == "" {
 			return fmt.Errorf("--%s is required", name)
 		}
@@ -143,7 +140,7 @@ func handleRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	tok, err := os.ReadFile(*tokenFile)
+	sauth, err := readEnvelope(*skrunAuthPath)
 	if err != nil {
 		return err
 	}
@@ -158,10 +155,10 @@ func handleRun(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(ctrl)
-	cfg := &runner.Config{Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, Trust: roots, Environment: *env,
+	cfg := &runner.Config{StandIn: *standIn, Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, SkrunAuthorization: sauth, Trust: roots, Environment: *env,
 		ReplayDir: *replay, RunnerKey: rk,
-		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, Issuer: httpIssuer{url: *issuerURL, token: strings.TrimSpace(string(tok))}, GateURL: *gateURL,
-			GateToken: strings.TrimSpace(string(tok)), KeySetFile: *gateKeys, ReceiptKey: rck, ControlDir: ctrl}}
+		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, ReceiptKey: rck, ControlDir: ctrl, ReplayDir: *skrunReplay, AuthorizerKeyFile: *authorizerKey,
+			RunnerKeyID: dsse.KeyID(rk.Public().(ed25519.PublicKey))}}
 	rec, signed, err := runner.Run(context.Background(), cfg)
 	if err != nil {
 		return err
@@ -173,28 +170,6 @@ func handleRun(args []string) error {
 	fmt.Printf("record: %s\nexecuted_all_required=%v passed=%v counts=%+v\n", *out, rec.Summary.ExecutedAllRequired, rec.Summary.Passed, rec.Summary.Counts)
 	fmt.Println("note: this record is NOT evidence. Only `skeval verify` output may feed evidence signing.")
 	return nil
-}
-
-type httpIssuer struct{ url, token string }
-
-func (h httpIssuer) Issue(ctx context.Context, r sandbox.IssueRequest) ([]byte, error) {
-	body, _ := json.Marshal(r)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+h.token)
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("issuer status %d", resp.StatusCode)
-	}
-	return b, nil
 }
 
 func handleVerify(args []string) error {
