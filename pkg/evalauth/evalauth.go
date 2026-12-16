@@ -50,6 +50,12 @@ type Limits struct {
 	MaxExecutions int `json:"max_executions"`
 }
 
+// ExecutablePin pins one binary (a command or an interpreter) an evaluation may start, by base name and the sha256 of the file skrun resolves.
+type ExecutablePin struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+}
+
 type Capabilities struct {
 	Network         string       `json:"network"` // none | stub-only
 	Secrets         []string     `json:"secrets"` // must be empty
@@ -60,6 +66,8 @@ type Capabilities struct {
 	Model           string       `json:"model"` // scripted | provider
 	ModelBudget     *ModelBudget `json:"model_budget,omitempty"`
 	Limits          Limits       `json:"limits"`
+	// Executables are the binaries the evaluation may start; at least one (an evaluation never runs whatever is on the PATH).
+	Executables []ExecutablePin `json:"executables"`
 }
 
 type Payload struct {
@@ -214,6 +222,16 @@ func (c *Capabilities) validate() error {
 		}
 	default:
 		return fmt.Errorf("model %q", c.Model)
+	}
+	if len(c.Executables) == 0 || len(c.Executables) > 32 {
+		return errors.New("the authorization pins no executable (capabilities.executables)")
+	}
+	seenPin := map[string]bool{}
+	for _, x := range c.Executables {
+		if x.Name == "" || x.Name != filepath.Base(x.Name) || x.Name == "." || x.Name == ".." || !canon.ValidDigest(x.SHA256) || seenPin[x.Name] {
+			return fmt.Errorf("executable pin %q is malformed or duplicated (a base name and sha256:<hex>)", x.Name)
+		}
+		seenPin[x.Name] = true
 	}
 	l := c.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||

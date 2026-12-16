@@ -288,7 +288,7 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 		TimeoutSeconds: c.Limits.TimeoutSeconds, MaxMemoryMB: c.Limits.MaxMemoryMB, MaxPIDs: c.Limits.MaxPIDs, MaxOutputBytes: c.Limits.MaxOutputBytes,
 		AuthorizationID: sea.Payload.AuthorizationID, AuthorizationDigest: sea.Digest,
 		Grant: sandbox.Grant{TimeoutSeconds: caps.Limits.TimeoutSeconds, MaxMemoryMB: caps.Limits.MaxMemoryMB, MaxPIDs: caps.Limits.MaxPIDs, MaxCPUSeconds: caps.Limits.MaxCPUSeconds,
-			MaxOutputBytes: caps.Limits.MaxOutputBytes, WorkspaceWrite: caps.WorkspaceWrite}}
+			MaxOutputBytes: caps.Limits.MaxOutputBytes, WorkspaceWrite: caps.WorkspaceWrite, Executables: pinsOf(caps.Executables)}}
 	job.Authorization, _ = json.Marshal(sea.Envelope)
 	artPath, wsPath := cfg.Sandbox.Paths(job)
 
@@ -564,5 +564,13 @@ func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observa
 		out = append(out, g)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return false })
+	return out
+}
+
+func pinsOf(in []evalauth.ExecutablePin) []sandbox.Pin {
+	out := make([]sandbox.Pin, 0, len(in))
+	for _, p := range in {
+		out = append(out, sandbox.Pin{Name: p.Name, SHA256: p.SHA256})
+	}
 	return out
 }

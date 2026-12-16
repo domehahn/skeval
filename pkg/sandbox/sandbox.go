@@ -35,7 +35,12 @@ type Grant struct {
 	TimeoutSeconds, MaxMemoryMB, MaxPIDs, MaxCPUSeconds int
 	MaxOutputBytes                                      int64
 	WorkspaceWrite                                      bool
+	// Executables are the binaries the authorization pins (base name and sha256): the receipt must show that skrun started exactly one of them.
+	Executables []Pin
 }
+
+// Pin pins one executable.
+type Pin struct{ Name, SHA256 string }
 
 // Result is what the sandbox reports back.
 type Result struct {

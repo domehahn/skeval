@@ -31,7 +31,8 @@ var authDigest = "sha256:" + strings.Repeat("a", 64)
 
 func sum(s string) string { h := sha256.Sum256([]byte(s)); return "sha256:" + hex.EncodeToString(h[:]) }
 
-var grant = sandbox.Grant{TimeoutSeconds: 30, MaxMemoryMB: 256, MaxPIDs: 64, MaxCPUSeconds: 30, MaxOutputBytes: 1 << 20, WorkspaceWrite: false}
+var grant = sandbox.Grant{TimeoutSeconds: 30, MaxMemoryMB: 256, MaxPIDs: 64, MaxCPUSeconds: 30, MaxOutputBytes: 1 << 20, WorkspaceWrite: false,
+	Executables: []sandbox.Pin{{Name: filepath.Base(shPath()), SHA256: sum("sh")}}}
 
 type env struct {
 	k   *testkit.Keys
@@ -107,6 +108,10 @@ func TestAdapterRefusesUntrustworthyReceipts(t *testing.T) {
 		"other policy (a wider policy than the narrowed one)": {mutate: func(r *sandbox.SkReceipt) { r.PolicyDigest = sum("x") }, want: "another artifact or policy"},
 		"insecure backend":                                    {mutate: func(r *sandbox.SkReceipt) { r.IsolationBackend = "process-dev" }, want: "secure isolation"},
 		"empty backend":                                       {mutate: func(r *sandbox.SkReceipt) { r.IsolationBackend = "" }, want: "secure isolation"},
+		"another binary than the pinned one":                  {mutate: func(r *sandbox.SkReceipt) { r.ExecutableSHA256 = sum("evil") }, want: "does not pin"},
+		"a binary under another name":                         {mutate: func(r *sandbox.SkReceipt) { r.ExecutablePath = "/usr/bin/python3" }, want: "does not pin"},
+		"no executable named in the receipt":                  {mutate: func(r *sandbox.SkReceipt) { r.ExecutablePath, r.ExecutableSHA256 = "", "" }, want: "does not pin"},
+		"more processes than the authorization allows":        {mutate: func(r *sandbox.SkReceipt) { r.ResourceUsage = &sandbox.SkUsage{PeakPIDs: 65} }, want: "processes"},
 		"signed by another key":                               {mutate: func(r *sandbox.SkReceipt) {}, other: true, want: "signature"},
 		"beacon of another run":                               {mutate: func(r *sandbox.SkReceipt) { r.Stdout = "skeval-start-deadbeef\nresult\n" }, want: "no start beacon"},
 	}

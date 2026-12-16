@@ -145,7 +145,8 @@ type AuthOpts struct {
 
 func Caps() evalauth.Capabilities {
 	return evalauth.Capabilities{Network: "none", Secrets: []string{}, WorkspaceWrite: true, Model: "scripted",
-		Limits: evalauth.Limits{TimeoutSeconds: 30, MaxMemoryMB: 1024, MaxPIDs: 256, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 30, MaxExecutions: 64}}
+		Executables: []evalauth.ExecutablePin{{Name: "sh", SHA256: "sha256:" + strings.Repeat("0", 64)}},
+		Limits:      evalauth.Limits{TimeoutSeconds: 30, MaxMemoryMB: 1024, MaxPIDs: 256, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 30, MaxExecutions: 64}}
 }
 
 func MintAuth(t testing.TB, k *Keys, pkg *Package, s *spec.Spec, o AuthOpts) dsse.Envelope {

@@ -90,12 +90,13 @@ type skIdent struct {
 	Platform         string `json:"platform,omitempty"`
 	IsolationBackend string `json:"isolation_backend,omitempty"`
 }
-type skUsage struct {
+type SkUsage struct {
 	StdoutBytes  int64 `json:"stdout_bytes"`
 	StderrBytes  int64 `json:"stderr_bytes"`
 	DurationMS   int64 `json:"duration_ms"`
 	CPUMS        int64 `json:"cpu_ms,omitempty"`
 	PeakMemoryKB int64 `json:"peak_memory_kb,omitempty"`
+	PeakPIDs     int64 `json:"peak_pids,omitempty"`
 }
 
 // SkWrite is a workspace change skrun observed (evaluation mode).
@@ -129,7 +130,7 @@ type SkReceipt struct {
 	Stderr           string     `json:"stderr,omitempty"`
 	StdoutDigest     string     `json:"stdout_digest,omitempty"`
 	StderrDigest     string     `json:"stderr_digest,omitempty"`
-	ResourceUsage    *skUsage   `json:"resource_usage,omitempty"`
+	ResourceUsage    *SkUsage   `json:"resource_usage,omitempty"`
 	DeniedActions    []skDenied `json:"denied_actions"`
 	Error            string     `json:"error,omitempty"`
 	// evaluation mode (skrun exec --evaluation)
@@ -315,6 +316,12 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 		return nil, errors.New("receipt is for another attempt")
 	case rc.ArtifactDigest != j.ArtifactDigest || rc.PolicyDigest != polDigest:
 		return nil, errors.New("receipt is bound to another artifact or policy than the authorized, narrowed one")
+	case len(j.Grant.Executables) == 0:
+		return nil, errors.New("the authorization pins no executable: an evaluation never starts an unpinned binary")
+	case !pinnedExecutable(j.Grant.Executables, rc.ExecutablePath, rc.ExecutableSHA256):
+		return nil, fmt.Errorf("skrun started %q (sha256 %s), which the authorization does not pin", rc.ExecutablePath, rc.ExecutableSHA256)
+	case rc.ResourceUsage != nil && j.Grant.MaxPIDs > 0 && rc.ResourceUsage.PeakPIDs > int64(j.Grant.MaxPIDs):
+		return nil, fmt.Errorf("the run reached %d processes, above the %d the authorization allows", rc.ResourceUsage.PeakPIDs, j.Grant.MaxPIDs)
 	case rc.IsolationBackend == "" || rc.IsolationBackend == "process-dev":
 		return nil, errors.New("receipt does not show a secure isolation backend")
 	case sha256hex(rc.Stdout) != rc.StdoutDigest || sha256hex(rc.Stderr) != rc.StderrDigest:
@@ -348,4 +355,17 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// pinnedExecutable reports whether the binary skrun resolved (path and the sha256 it computed over the file) is one the authorization pins.
+func pinnedExecutable(pins []Pin, path, sha string) bool {
+	if path == "" || sha == "" {
+		return false
+	}
+	for _, p := range pins {
+		if p.Name == filepath.Base(path) && p.SHA256 == sha {
+			return true
+		}
+	}
+	return false
 }

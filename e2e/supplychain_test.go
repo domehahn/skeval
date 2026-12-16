@@ -215,7 +215,7 @@ func setup(t *testing.T) *chain {
 		"runtime": map[string]any{"allowed_commands": []string{c.sh.name}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false,
 			"timeout_seconds": 20, "max_output_bytes": 1 << 20, "require_executable_pins": true,
 			"executables": map[string]any{c.sh.name: map[string]string{"path": c.sh.path, "sha256": c.sh.sha}}},
-		"evaluation": map[string]any{"environment": testkit.Environment, "pinned_specs": []map[string]string{{"spec_digest": specD, "suite_digest": suiteD}},
+		"evaluation": map[string]any{"environment": testkit.Environment, "executables": []map[string]string{{"name": c.sh.name, "sha256": c.sh.sha}}, "pinned_specs": []map[string]string{{"spec_digest": specD, "suite_digest": suiteD}},
 			"runner_keys": []string{dsse.KeyID(c.k.Runner.Public().(ed25519.PublicKey))}, "allow_workspace_write": true,
 			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 1024, "max_pids": 256, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 64}},
 	}

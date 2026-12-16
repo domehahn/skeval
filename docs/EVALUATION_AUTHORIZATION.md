@@ -129,3 +129,10 @@ listed in `docs/EVALUATION_RECORD.md` ("Consumer contract"). Consumers must trea
   receipt bound to it, to name the started executable and to list exactly the workspace writes the runner recorded (two independent observers).
 * **Still open** (not closed by this change): interpreter pinning (only the binary skrun starts, `sh`, is recorded; the interpreter the wrapper execs is not),
   observed capability denials and a peak process count in the receipt, `network: "stub-only"` (the spec needs none; skrun refuses it).
+
+## Pinned executables and the process count (cycle 3, ADP-E07-R004, R005, R020)
+
+`capabilities.executables` pins, by base name and sha256, every binary (interpreters included) the evaluation may start; an authorization without one is
+invalid. The adapter (and so the verifier, which re-checks the signed receipt) refuses a run whose receipt shows another `executable_path`/`executable_sha256`,
+and a receipt whose `resource_usage.peak_pids` exceeds `max_pids`. Honest gaps: observed denials and the stub-only network are not implemented (see skrun
+docs/EVALUATION_MODE.md); `denied_actions` is empty by construction and must not be read as "nothing attempted".
