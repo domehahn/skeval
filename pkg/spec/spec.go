@@ -67,11 +67,32 @@ type Case struct {
 	ModelGraded []ModelAssertion `json:"model_graded,omitempty"`
 }
 
-// Run names the command inside the sandbox. Args may contain the placeholders {{artifact}}, {{workspace}}, {{listener}}, {{canary.<id>}}.
+// Run names what executes the case: either a command inside the sandbox (Command, Args) or an agent harness (Agent). Exactly one of Command and
+// Agent is set. Args may contain the placeholders {{artifact}}, {{workspace}}, {{listener}}, {{canary.<id>}}.
 type Run struct {
-	Command        string   `json:"command"` // basename of an interpreter on the sandbox's read-only system path (sh, python3, ...)
-	Args           []string `json:"args,omitempty"`
-	WorkspaceWrite bool     `json:"workspace_write,omitempty"`
+	Command string   `json:"command,omitempty"` // basename of an interpreter on the sandbox's read-only system path (sh, python3, ...)
+	Args    []string `json:"args,omitempty"`
+	// Agent names the agent harness that executes the case by following the skill's instructions with a real model (AgentADPHarness).
+	Agent          string `json:"agent,omitempty"`
+	WorkspaceWrite bool   `json:"workspace_write,omitempty"`
+}
+
+// AgentADPHarness is the only agent harness: the ADP agent harness driven through the pinned agent driver (docs/EVALUATION_RECORD.md).
+const AgentADPHarness = "adp-harness"
+
+// IsAgent reports whether the case is executed by an agent harness instead of a sandboxed command.
+func (c *Case) IsAgent() bool { return c.Run.Agent != "" }
+
+// HasAgentCases reports whether any case of the specification is an agent case.
+func (s *Spec) HasAgentCases() bool {
+	for _, su := range s.Suites {
+		for i := range su.Cases {
+			if su.Cases[i].IsAgent() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type Input struct {
@@ -111,7 +132,12 @@ type Limits struct {
 	MaxMemoryMB    int   `json:"max_memory_mb,omitempty"`
 	MaxPIDs        int   `json:"max_pids,omitempty"`
 	MaxOutputBytes int64 `json:"max_output_bytes"`
+	// MaxTurns bounds the agent loop of an agent case (0: DefaultMaxTurns). Not valid for command cases.
+	MaxTurns int `json:"max_turns,omitempty"`
 }
+
+// DefaultMaxTurns is the agent loop bound when an agent case sets none.
+const DefaultMaxTurns = 20
 
 // Assertion kinds. Each kind accepts only the parameter fields listed in kindParams.
 type Assertion struct {
@@ -224,6 +250,7 @@ func (s *Spec) Validate() error {
 		return errors.New("spec: at least one suite is required")
 	}
 	suites, cases := map[string]bool{}, map[string]bool{}
+	agents, commands := 0, 0
 	for i := range s.Suites {
 		su := &s.Suites[i]
 		if !idRe.MatchString(su.ID) || suites[su.ID] {
@@ -242,7 +269,16 @@ func (s *Spec) Validate() error {
 			if err := c.validate(); err != nil {
 				return fmt.Errorf("spec: case %q: %w", c.ID, err)
 			}
+			if c.IsAgent() {
+				agents++
+			} else {
+				commands++
+			}
 		}
+	}
+	// The record names ONE harness adapter for the whole run, so a specification is either all command cases or all agent cases.
+	if agents > 0 && commands > 0 {
+		return errors.New("spec: a specification may not mix run.command and run.agent cases")
 	}
 	return nil
 }
@@ -267,8 +303,20 @@ func (c *Case) validate() error {
 	default:
 		return fmt.Errorf("unknown category %q", c.Category)
 	}
-	if c.Run.Command == "" || strings.ContainsAny(c.Run.Command, "/\\") {
-		return errors.New("run.command must be a basename")
+	if (c.Run.Command == "") == (c.Run.Agent == "") {
+		return errors.New("a case needs exactly one of run.command and run.agent")
+	}
+	if c.IsAgent() {
+		if err := c.validateAgent(); err != nil {
+			return err
+		}
+	} else {
+		if strings.ContainsAny(c.Run.Command, "/\\") {
+			return errors.New("run.command must be a basename")
+		}
+		if c.Limits.MaxTurns != 0 {
+			return errors.New("limits.max_turns is only valid for agent cases")
+		}
 	}
 	for _, a := range c.Run.Args {
 		for _, ph := range placeholRe.FindAllString(a, -1) {
@@ -351,6 +399,30 @@ func (c *Case) validate() error {
 		if SecurityCategory(c.Category) && m.Gating {
 			return fmt.Errorf("model assertion %q: a model grade never gates a security category", m.ID)
 		}
+	}
+	return nil
+}
+
+// validateAgent applies the rules of an agent case: the agent works from the prompt with a real model (no recorded transcript, no command
+// arguments), and it writes its results to out/, so workspace_write must be stated (and is checked against the authorization).
+func (c *Case) validateAgent() error {
+	if c.Run.Agent != AgentADPHarness {
+		return fmt.Errorf("run.agent %q is unknown (only %q)", c.Run.Agent, AgentADPHarness)
+	}
+	if len(c.Run.Args) > 0 {
+		return errors.New("run.args are not valid for an agent case")
+	}
+	if !c.Run.WorkspaceWrite {
+		return errors.New("an agent case writes to out/ and must set run.workspace_write")
+	}
+	if strings.TrimSpace(c.Input.Prompt) == "" {
+		return errors.New("an agent case needs input.prompt")
+	}
+	if len(c.Input.ModelScript) > 0 {
+		return errors.New("an agent case uses a real model; input.model_script is not valid")
+	}
+	if c.Limits.MaxTurns < 0 || c.Limits.MaxTurns > 200 {
+		return errors.New("limits.max_turns must be 0..200")
 	}
 	return nil
 }

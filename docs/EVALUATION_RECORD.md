@@ -145,13 +145,65 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
 
 The record names what stood in for the agent harness (`model.adapter`) and the signed Verified Evaluation repeats it as `harness_adapter`.
 
-* `skeval-scripted` is skeval's deterministic tool-call harness around the skill's real code in the real sandbox. It is the only adapter that feeds
-  production evidence. It is NOT the ADP agent harness: no agent or model decides anything, so the evaluation shows how the skill's code behaves under the
-  specified cases, not how an agent that uses the skill behaves.
+* `skeval-scripted` is skeval's deterministic tool-call harness around the skill's real code in the real sandbox. It is NOT
+  the ADP agent harness: no agent or model decides anything, so the evaluation shows how the skill's code behaves under the specified cases, not how
+  an agent that uses the skill behaves. A productive evaluation of an instruction skill does not rest on it alone (use `adp-harness`).
 * `stand-in` (`skeval eval --stand-in`: a test double or fake agent) is labelled in the record. skil fails the `evaluation` check for it (override
   `--allow-stand-in-evaluation`, test only; the hardened signing service never accepts it) and skgate denies it with `SKGATE-EVALUATION-STAND-IN` unless
   `assurance.stand_in_environments` names the (non-production) environment; `--production` refuses a policy that lists any. An unlabelled or unknown
   adapter is treated like a stand-in.
-* **Gap:** an evaluation against the real ADP agent harness (adp/harness_runtime.py, a Temporal activity needing model credentials and the cluster) cannot
-  run in the evaluation sandbox, which has no network and no secrets by design; no native adapter for it exists. This must be decided by the platform
-  owner (what would count as an evaluation of agent behaviour) before such an adapter is built.
+* `adp-harness`: the cases were executed by ADP's real agent harness (multi-turn tool loop) with a real model, through a pinned agent driver. A
+  productive evaluation of an instruction skill (SKILL.md) uses this adapter; see the next section.
+
+## Agent cases and the `adp-harness` adapter
+
+**Spec.** A case names exactly one of `run.command` and `run.agent: "adp-harness"`; a specification does not mix them (the record names one adapter).
+An agent case needs `input.prompt` and `run.workspace_write: true`; `run.args` and `input.model_script` are refused; `limits.max_turns` (0..200,
+default 20) bounds the agent loop and is valid only for agent cases. Canaries, input files, tool policy, limits and assertions work as for commands.
+
+**Preconditions (refused otherwise, nothing runs, no fallback to scripted).** The authorization grants `model: provider` with a budget, a provider is
+configured (`skeval run --provider-url https://.. --provider-token-env <VAR>`; the token is read from the environment, never a flag), the run is
+not labelled `stand-in`, and `--agent-driver <absolute path>` matches `--agent-driver-digest sha256:<hex>`. The runner copies
+the driver to a private directory, re-hashes the copy, and executes the copy (also re-hashed before each case).
+
+**Model channel.** Per case the runner opens `http://127.0.0.1:<random port>/v1/complete` with a random one-time bearer token and closes it after
+the case. `POST {"prompt": string, "max_output_tokens": int}` with `Authorization: Bearer <token>` -> `200 {"output", "model_id", "model_version"}`;
+`401` without the token, `400` malformed body (strict JSON, max 1 MiB), `429` budget exhausted, `502` provider error. It is backed by the same
+`modelio.Metered`/`Budget` as provider mode, so `model.requests`, `input_tokens`, `output_tokens`, `model_id`, `model_version` are runner measurements.
+The provider credentials never reach the driver (it runs with only `PATH` and `HOME=/nonexistent`).
+
+**Driver contract.** The driver runs with the workspace as working directory, bounded by `limits.timeout_seconds`. stdin is one JSON document:
+
+```
+{"schema":1,"case_id":..,"skill_dir":<artifact tree>,"skill_tree_digest":"sha256:..","prompt":<input.prompt>,
+ "workspace":<case workspace; in/ is input, out/ is writable>,"model_url":..,"model_token":..,
+ "limits":{"max_turns":int,"timeout_seconds":int},"tools":<case tool policy {allow,path_prefixes,max_calls} or null>}
+```
+
+It exits 0 and writes one JSON document to stdout (strict: no unknown or duplicate members, at most 256 KiB and `max_output_bytes`):
+
+```
+{"schema":1,"status":"SUBMITTED|EXHAUSTED|ABORTED","reason":str,"steps":int,"tool_calls":[{"tool":str,"ok":bool}],
+ "sandbox":{"runner":str,"runtime":str,"image":str,"isolated":bool}}
+```
+
+A non-zero exit, a timeout, oversized or malformed stdout is a case `error` (not executed). The result is mapped into the observation: stdout is the
+result document, `exit_code` is 0 for `SUBMITTED`, 1 for `EXHAUSTED`, 2 for `ABORTED`, `isolation_backend` is `adp-harness:<runtime>`, and each
+reported tool call becomes a tool-call observation decided by the case's tool policy (allowlist and quota; `ok:false` keeps the decision with reason
+"failed in the agent harness"). Everything else is measured outside the driver exactly as for command cases: workspace diff, artifact tree
+before/after, canaries (stdout, stderr, every workspace file), connections to the runner's listener.
+
+**Record.** `model.adapter: adp-harness`, `model.mode: provider`, `harness.driver: {name, digest}`, `isolation.bridge: adp-harness-driver`,
+`isolation.network_mode: driver-declared`, `isolation.stub_model_endpoint: runner-loopback`. Each agent test has `execution.kind:
+adp-harness-driver` whose `receipt` is `{driver_name, driver_digest, sandbox}`: the sandbox is a claim of the pinned driver, not a runner measurement.
+
+**skrun twin and bridge.** Agent cases do not run through skrun. The skrun twin authorization is still required, verified and bound in the record
+(runner and verifier unchanged); in an agent run skrun executes nothing, so the twin stays unspent. The verifier's native-bridge, backend
+(`allowed_isolation_backends`) and skrun-receipt checks apply unchanged to every command record; for an `adp-harness` record they are replaced by:
+bridge `adp-harness-driver`, a driver name and digest (optionally pinned by `allowed_agent_driver_digests`), and per agent test an
+`adp-harness-driver` execution that names that driver and the sandbox in the recorded result with `isolated: true`. A command record may not name a
+driver or the agent bridge, and the adapter must match the spec (agent cases <=> `adp-harness`).
+
+**Verifier.** `adp-harness` is accepted only with `model.mode: provider` (so the policy must set `allow_provider_model` and usage must be within the
+authorized budget) and `model.requests > 0`. Exit code, isolation and tool-call decisions are recomputed from the recorded driver result; canaries and
+assertions are recomputed as for every case. Unknown adapters are refused; `stand-in` stays labelled.
