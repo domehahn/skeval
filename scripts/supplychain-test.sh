@@ -8,17 +8,18 @@
 #   SKGATE_SRC  skgate with the Evaluation Authorization issuer and require_evaluation
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+RUN=${ADP_TEST_RUN_ID:-$(basename "$0" .sh)-$$}
 for v in SKIL_SRC SKRUN_SRC SKGATE_SRC; do
   eval "p=\$$v"
   [ -n "$p" ] && [ -d "$p" ] || { echo "$v must point at a source tree" >&2; exit 2; }
 done
 if ! docker image inspect skeval-supplychain-test >/dev/null 2>&1; then
-  docker build -q -t skeval-supplychain-test -f "$ROOT/scripts/Dockerfile.supplychain-test" "$ROOT/scripts" >/dev/null
+  docker build -q --label adp.test.project=adp --label adp.test.run-id=$RUN --label adp.test.lifecycle=ephemeral -t skeval-supplychain-test -f "$ROOT/scripts/Dockerfile.supplychain-test" "$ROOT/scripts" >/dev/null
 fi
 C=skeval-sc-$$
-docker run -d --name "$C" --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+docker run -d --name "$C" --label adp.test.project=adp --label adp.test.run-id=$RUN --label adp.test.lifecycle=ephemeral --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
   --cap-add SYS_ADMIN --pids-limit 8192 --memory 8g skeval-supplychain-test sleep 7200 >/dev/null
-trap 'docker rm -f "$C" >/dev/null 2>&1' EXIT
+trap 'docker rm -f -v "$C" >/dev/null 2>&1' EXIT
 ship() { # name dir
   tar -C "$2" --exclude .git --exclude .agents --exclude .claude --exclude .agentic --exclude .github --exclude .codex -c . | docker exec -i "$C" sh -c "mkdir -p /src/$1 && tar -x -C /src/$1 2>/dev/null"
 }
