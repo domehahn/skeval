@@ -1,0 +1,262 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/runner"
+	"github.com/domehahn/skeval/pkg/sandbox"
+	"github.com/domehahn/skeval/pkg/spec"
+	"github.com/domehahn/skeval/pkg/treedigest"
+	"github.com/domehahn/skeval/pkg/trust"
+	"github.com/domehahn/skeval/pkg/verifier"
+)
+
+func readKey(path string) (ed25519.PrivateKey, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("key file %s must not be accessible by group or others", path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(raw) != ed25519.PrivateKeySize {
+		return nil, errors.New("key file must contain a hex-encoded 64-byte Ed25519 private key")
+	}
+	return ed25519.PrivateKey(raw), nil
+}
+
+func readEnvelope(path string) (dsse.Envelope, error) {
+	var env dsse.Envelope
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return env, err
+	}
+	return env, json.Unmarshal(b, &env)
+}
+
+func handleSpec(args []string) error {
+	if len(args) != 2 || args[0] != "validate" {
+		return errors.New("usage: skeval spec validate <spec.json>")
+	}
+	s, _, err := spec.Load(args[1])
+	if err != nil {
+		return err
+	}
+	d, _ := s.Digest()
+	sd, _ := s.SuitesDigest()
+	fmt.Printf("spec valid\nspec_digest=%s\nsuite_digest=%s\n", d, sd)
+	return nil
+}
+
+// handleKeygen creates a key for tests and key ceremonies. Production keys come from the organization's KMS/HSM procedures, not from here.
+func handleKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	out := fs.String("out", "", "private key file to create (0600)")
+	purpose := fs.String("purpose", "", "evaluation-runner | evaluation-verifier | evaluation-authorizer | runtime-receipt")
+	name := fs.String("name", "", "identity name bound to the key")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" || *purpose == "" || *name == "" {
+		return errors.New("--out, --purpose and --name are required")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(hex.EncodeToString(priv) + "\n"); err != nil {
+		return err
+	}
+	_ = f.Close()
+	b, _ := json.MarshalIndent(trust.MakeEntry(pub, *purpose, *name), "", "  ")
+	fmt.Printf("%s\n", b) // add this entry to the trust roots of every consumer
+	return nil
+}
+
+func handleRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	specPath := fs.String("spec", "", "evaluation specification (json)")
+	art := fs.String("artifact-dir", "", "unpacked artifact tree")
+	pkg := fs.String("package", "", "package archive the tree was unpacked from (optional; skrun re-verifies the mapping)")
+	authPath := fs.String("authorization", "", "evaluation authorization (DSSE json)")
+	trustPath := fs.String("trust", "", "trust roots")
+	keyPath := fs.String("runner-key", "", "runner private key file (0600)")
+	env := fs.String("environment", "", "assurance-* environment")
+	replay := fs.String("replay-dir", "", "directory that records consumed authorization ids")
+	out := fs.String("out", "evaluation-record.dsse.json", "signed record output")
+	skrunBin := fs.String("skrun", "skrun", "skrun binary")
+	issuerURL := fs.String("issuer-url", "", "assurance gate endpoint that issues the skgate execution authorization for one run (POST IssueRequest json -> {\"signed_authorization\":...})")
+	gateURL := fs.String("gate-url", "", "assurance gate base url skrun consumes at")
+	tokenFile := fs.String("gate-token-file", "", "gate bearer token file")
+	gateKeys := fs.String("gate-keys", "", "gate public key / key set file given to skrun")
+	receiptKey := fs.String("receipt-key", "", "skrun receipt signing key file (hex 64-byte, 0600); its public key must be a runtime-receipt root")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	for name, v := range map[string]string{"spec": *specPath, "artifact-dir": *art, "authorization": *authPath, "trust": *trustPath, "runner-key": *keyPath,
+		"environment": *env, "replay-dir": *replay, "issuer-url": *issuerURL, "gate-url": *gateURL, "gate-token-file": *tokenFile, "gate-keys": *gateKeys, "receipt-key": *receiptKey} {
+		if v == "" {
+			return fmt.Errorf("--%s is required", name)
+		}
+	}
+	s, _, err := spec.Load(*specPath)
+	if err != nil {
+		return err
+	}
+	roots, err := trust.Load(*trustPath)
+	if err != nil {
+		return err
+	}
+	rk, err := readKey(*keyPath)
+	if err != nil {
+		return err
+	}
+	rck, err := readKey(*receiptKey)
+	if err != nil {
+		return err
+	}
+	auth, err := readEnvelope(*authPath)
+	if err != nil {
+		return err
+	}
+	tok, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return err
+	}
+	pd := ""
+	if *pkg != "" {
+		if pd, err = treedigest.FileDigest(*pkg); err != nil {
+			return err
+		}
+	}
+	ctrl, err := os.MkdirTemp("", "skeval-control-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(ctrl)
+	cfg := &runner.Config{Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, Trust: roots, Environment: *env,
+		ReplayDir: *replay, RunnerKey: rk,
+		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, Issuer: httpIssuer{url: *issuerURL, token: strings.TrimSpace(string(tok))}, GateURL: *gateURL,
+			GateToken: strings.TrimSpace(string(tok)), KeySetFile: *gateKeys, ReceiptKey: rck, ControlDir: ctrl}}
+	rec, signed, err := runner.Run(context.Background(), cfg)
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(signed, "", "  ")
+	if err := os.WriteFile(*out, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("record: %s\nexecuted_all_required=%v passed=%v counts=%+v\n", *out, rec.Summary.ExecutedAllRequired, rec.Summary.Passed, rec.Summary.Counts)
+	fmt.Println("note: this record is NOT evidence. Only `skeval verify` output may feed evidence signing.")
+	return nil
+}
+
+type httpIssuer struct{ url, token string }
+
+func (h httpIssuer) Issue(ctx context.Context, r sandbox.IssueRequest) ([]byte, error) {
+	body, _ := json.Marshal(r)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("authorization", "Bearer "+h.token)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("issuer status %d", resp.StatusCode)
+	}
+	return b, nil
+}
+
+func handleVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	recPath := fs.String("record", "", "signed evaluation record")
+	specPath := fs.String("spec", "", "the verifier's own copy of the specification")
+	trustPath := fs.String("trust", "", "verifier trust roots")
+	polPath := fs.String("policy", "", "verifier policy (json)")
+	keyPath := fs.String("verifier-key", "", "verifier private key file (0600)")
+	art := fs.String("artifact-dir", "", "artifact tree to re-hash (recommended)")
+	author := fs.String("artifact-author", "", "artifact author identity (must differ from the spec author)")
+	out := fs.String("out", "verified-evaluation.dsse.json", "signed verified evaluation output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	for name, v := range map[string]string{"record": *recPath, "spec": *specPath, "trust": *trustPath, "policy": *polPath, "verifier-key": *keyPath} {
+		if v == "" {
+			return fmt.Errorf("--%s is required", name)
+		}
+	}
+	s, _, err := spec.Load(*specPath)
+	if err != nil {
+		return err
+	}
+	roots, err := trust.Load(*trustPath)
+	if err != nil {
+		return err
+	}
+	pb, err := os.ReadFile(*polPath)
+	if err != nil {
+		return err
+	}
+	pol, err := verifier.ParsePolicy(pb)
+	if err != nil {
+		return err
+	}
+	vk, err := readKey(*keyPath)
+	if err != nil {
+		return err
+	}
+	env, err := readEnvelope(*recPath)
+	if err != nil {
+		return err
+	}
+	res, err := verifier.Verify(verifier.Input{Envelope: env, Spec: s, Trust: roots, Policy: pol, ArtifactDir: *art, ArtifactAuthor: *author, VerifierKey: vk, Now: time.Now()})
+	if err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(res.Envelope, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(*out, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	v := res.Verified
+	fmt.Printf("verified evaluation: %s\nexecuted_all_required=%v coverage_sufficient=%v passed=%v positive=%v counts=%+v\n", *out, v.ExecutedAllRequired, v.CoverageSufficient, v.Passed, v.Positive(), v.Counts)
+	for _, n := range res.Notes {
+		fmt.Println("note:", n)
+	}
+	if !v.Positive() {
+		os.Exit(3) // complete-but-negative and incomplete are both non-zero: a pipeline must not continue on exit 0 by accident
+	}
+	return nil
+}

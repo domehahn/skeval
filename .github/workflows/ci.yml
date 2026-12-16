@@ -14,7 +14,9 @@ jobs:
     - uses: actions/setup-go@v5
       with:
         go-version: '1.23'
-    - name: Run Tests
-      run: go test -v ./...
+    - name: Vet
+      run: go vet ./...
+    - name: Run Tests (unit; the real-sandbox e2e tests skip without skil/skrun binaries and linux isolation)
+      run: go test -race -v ./...
     - name: Build
       run: go build -v ./cmd/skeval

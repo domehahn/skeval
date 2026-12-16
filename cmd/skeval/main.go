@@ -24,6 +24,22 @@ func main() {
 		fmt.Printf("skeval version %s\n", version)
 	case "gen":
 		handleGen(os.Args[2:])
+	case "spec", "keygen", "run", "verify":
+		var err error
+		switch cmd {
+		case "spec":
+			err = handleSpec(os.Args[2:])
+		case "keygen":
+			err = handleKeygen(os.Args[2:])
+		case "run":
+			err = handleRun(os.Args[2:])
+		case "verify":
+			err = handleVerify(os.Args[2:])
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		printUsage()
@@ -35,7 +51,11 @@ func printUsage() {
 	fmt.Println(`skeval — Synthetic Behavioral & Adversarial Evaluation Generator for AI Agent Skills
 
 Usage:
-  skeval gen --skill <name> --tools <tool1,tool2>
+  skeval gen --skill <name> --tools <tool1,tool2>     (generates test CASES; nothing is executed or passed by this)
+  skeval spec validate <spec.json>
+  skeval run --spec ... --artifact-dir ... --authorization ... (runs the spec in skrun's sandbox, signs an Evaluation Record)
+  skeval verify --record ... --spec ... --policy ...  (independent verifier; the only output that may feed evidence signing)
+  skeval keygen --out <file> --purpose <p> --name <n>  (tests and key ceremonies)
   skeval version`)
 }
 

@@ -28,3 +28,10 @@ go install github.com/domehahn/skeval/cmd/skeval@latest
 # Generate a synthetic evaluation suite for a skill
 skeval gen --skill "git-reviewer" --tools "git_diff,git_commit"
 ```
+
+## Evaluation runner (executed tests, not generated ones)
+
+`skeval gen` only generates test cases; nothing is executed or passed by it. `skeval run` executes a versioned specification
+(`skeval.spec/v1`) against an artifact tree inside skrun's sandbox, evaluates deterministic assertions OUTSIDE the skill over recorded
+observations, and signs an Evaluation Record. `skeval verify` is the independent verifier; only its output may feed evidence signing.
+A skill never decides its own result. See `docs/EVALUATION_RECORD.md` and `docs/EVALUATION_AUTHORIZATION.md`.
