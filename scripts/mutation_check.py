@@ -53,9 +53,9 @@ M = [
     ("sandbox: more processes than allowed accepted", "pkg/sandbox/skrun.go", "rc.ResourceUsage.PeakPIDs > int64(j.Grant.MaxPIDs):", "false:", "./pkg/sandbox", False),
     ("verifier: unknown harness adapter accepted", "pkg/verifier/verifier.go", "if rec.Model.Adapter != record.AdapterScripted && rec.Model.Adapter != record.AdapterStandIn {", "if false {", "./pkg/verifier", False),
     ("verifier: the adapter label is not carried into the verified evaluation", "pkg/verifier/verifier.go", "HarnessAdapter: rec.Model.Adapter, Counts: sum.Counts,", "HarnessAdapter: record.AdapterScripted, Counts: sum.Counts,", "./pkg/verifier", False),
-    ("sandbox: start beacon not required", "pkg/sandbox/skrun.go", 'if !strings.HasPrefix(rc.Stdout, nonce+"\\n") {', "if false {", "./pkg/sandbox", False),
-    ("sandbox: receipt artifact/policy binding not checked", "pkg/sandbox/skrun.go", "if rc.ArtifactDigest != j.ArtifactDigest || rc.PolicyDigest != polDigest {", "if false {", "./pkg/sandbox", False),
-    ("sandbox: insecure backend accepted", "pkg/sandbox/skrun.go", 'if rc.IsolationBackend == "" || rc.IsolationBackend == "process-dev" {', "if false {", "./pkg/sandbox", False),
+    ("sandbox: start beacon not required", "pkg/sandbox/skrun.go", 'case !strings.HasPrefix(rc.Stdout, nonce+"\\n"):', "case false:", "./pkg/sandbox", False),
+    ("sandbox: receipt artifact/policy binding not checked", "pkg/sandbox/skrun.go", "case rc.ArtifactDigest != j.ArtifactDigest || rc.PolicyDigest != polDigest:", "case false:", "./pkg/sandbox", False),
+    ("sandbox: insecure backend accepted", "pkg/sandbox/skrun.go", 'case rc.IsolationBackend == "" || rc.IsolationBackend == "process-dev":', "case false:", "./pkg/sandbox", False),
     ("sandbox: production environment accepted", "pkg/sandbox/skrun.go", 'if !strings.HasPrefix(s.Environment, "assurance-") {', "if false {", "./pkg/sandbox", False),
     # combined: the gate authorizes network AND the adapter does not refuse it; only the real sandbox + listener observation can notice
 ]
