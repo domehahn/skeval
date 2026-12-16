@@ -50,6 +50,8 @@ const (
 )
 
 type Config struct {
+	// StandIn labels the evaluation as driven by a stand-in (test double, fake agent): the record says so and skil/skgate refuse it for production.
+	StandIn        bool
 	Spec           *spec.Spec
 	ArtifactDir    string
 	PackageDigest  string // optional: archive digest the tree was unpacked from
@@ -145,11 +147,15 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		return nil, nil, errors.New("a provider is configured but the authorization grants scripted models only")
 	}
 	var meter *modelio.Metered
-	model := record.Model{Mode: "scripted", Deterministic: true}
+	adapter := record.AdapterScripted
+	if cfg.StandIn {
+		adapter = record.AdapterStandIn
+	}
+	model := record.Model{Adapter: adapter, Mode: "scripted", Deterministic: true}
 	if caps.Model == "provider" && cfg.Provider != nil {
 		b := &modelio.Budget{MaxRequests: caps.ModelBudget.MaxRequests, MaxInputTokens: caps.ModelBudget.MaxInputTokens, MaxOutputTokens: caps.ModelBudget.MaxOutputTokens}
 		meter = &modelio.Metered{P: cfg.Provider, B: b}
-		model = record.Model{Mode: "provider", Deterministic: false, Provider: cfg.Provider.Name()}
+		model = record.Model{Adapter: adapter, Mode: "provider", Deterministic: false, Provider: cfg.Provider.Name()}
 		model.BudgetDigest, _ = canon.DigestOf(caps.ModelBudget)
 	}
 	nCases := 0

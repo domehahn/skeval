@@ -198,6 +198,9 @@ func Verify(in Input) (*Result, error) {
 	if ea.Payload.PackageDigest != "" && rec.Subject.PackageDigest != "" && ea.Payload.PackageDigest != rec.Subject.PackageDigest {
 		return nil, refuse("package digest disagrees with the authorization")
 	}
+	if rec.Model.Adapter != record.AdapterScripted && rec.Model.Adapter != record.AdapterStandIn {
+		return nil, refuse("the record does not name a known harness adapter (%q)", rec.Model.Adapter)
+	}
 	if rec.Model.Mode == "provider" {
 		c := ea.Payload.Capabilities
 		if !in.Policy.AllowProviderModel || c.Model != "provider" || c.ModelBudget == nil {
@@ -264,7 +267,7 @@ func Verify(in Input) (*Result, error) {
 		AuthorizationID: ea.Payload.AuthorizationID, AuthorizationDigest: ea.Digest, TaskID: ea.Payload.TaskID, RunID: ea.Payload.RunID,
 		RunnerKeyID: rec.Runner.KeyID, RunnerIdentity: rec.Runner.Identity, RunnerVersion: rec.Runner.Version, RunnerDigest: rec.Runner.Digest,
 		HarnessDigest: rec.Harness.Digest, IsolationBackend: rec.Isolation.Backend, IsolationBridge: rec.Isolation.Bridge, PolicyDigest: rec.PolicyDigest,
-		VerifierPolicy: polD, ModelMode: rec.Model.Mode, Counts: sum.Counts, CoverageSufficient: coverage,
+		VerifierPolicy: polD, ModelMode: rec.Model.Mode, HarnessAdapter: rec.Model.Adapter, Counts: sum.Counts, CoverageSufficient: coverage,
 		ExecutedAllRequired: sum.ExecutedAllRequired, Passed: sum.Passed && coverage,
 		ObservationsDigest: rec.ObservationsDigest, ResultsDigest: rec.ResultsDigest,
 		VerifiedAt: in.Now.UTC().Format(time.RFC3339), ExpiresAt: in.Now.UTC().Add(life).Format(time.RFC3339),

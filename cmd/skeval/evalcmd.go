@@ -104,6 +104,7 @@ func handleRun(args []string) error {
 	trustPath := fs.String("trust", "", "trust roots")
 	keyPath := fs.String("runner-key", "", "runner private key file (0600)")
 	env := fs.String("environment", "", "assurance-* environment")
+	standIn := fs.Bool("stand-in", false, "label the evaluation as driven by a stand-in (test double, fake agent); skil and skgate refuse such evaluations for production")
 	replay := fs.String("replay-dir", "", "directory that records consumed authorization ids (the runner's ledger)")
 	skrunReplay := fs.String("skrun-replay-dir", "", "skrun's own single-use ledger (--evaluation-replay-dir)")
 	authorizerKey := fs.String("authorizer-key-file", "", "evaluation-authorizer public key file (hex or key set) skrun verifies the authorization with")
@@ -154,7 +155,7 @@ func handleRun(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(ctrl)
-	cfg := &runner.Config{Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, SkrunAuthorization: sauth, Trust: roots, Environment: *env,
+	cfg := &runner.Config{StandIn: *standIn, Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, SkrunAuthorization: sauth, Trust: roots, Environment: *env,
 		ReplayDir: *replay, RunnerKey: rk,
 		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, ReceiptKey: rck, ControlDir: ctrl, ReplayDir: *skrunReplay, AuthorizerKeyFile: *authorizerKey,
 			RunnerKeyID: dsse.KeyID(rk.Public().(ed25519.PublicKey))}}

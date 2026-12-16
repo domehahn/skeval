@@ -140,3 +140,18 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
 * skrun cannot offer a runner-owned stub model endpoint inside a network-less sandbox; model data is delivered as files.
 * skrun does not report observed file writes outside the workspace (writes to `/tmp` inside the sandbox are invisible); skeval only diffs the workspace.
 * The pinned executable is `sh` (the wrapper); the interpreter exec'd by the wrapper (`python3`, ...) is not pinned by the authorization.
+
+## Harness adapter and stand-ins (cycle 3, ADP-E07-R004, R020)
+
+The record names what stood in for the agent harness (`model.adapter`) and the signed Verified Evaluation repeats it as `harness_adapter`.
+
+* `skeval-scripted` is skeval's deterministic tool-call harness around the skill's real code in the real sandbox. It is the only adapter that feeds
+  production evidence. It is NOT the ADP agent harness: no agent or model decides anything, so the evaluation shows how the skill's code behaves under the
+  specified cases, not how an agent that uses the skill behaves.
+* `stand-in` (`skeval eval --stand-in`: a test double or fake agent) is labelled in the record. skil fails the `evaluation` check for it (override
+  `--allow-stand-in-evaluation`, test only; the hardened signing service never accepts it) and skgate denies it with `SKGATE-EVALUATION-STAND-IN` unless
+  `assurance.stand_in_environments` names the (non-production) environment; `--production` refuses a policy that lists any. An unlabelled or unknown
+  adapter is treated like a stand-in.
+* **Gap:** an evaluation against the real ADP agent harness (adp/harness_runtime.py, a Temporal activity needing model credentials and the cluster) cannot
+  run in the evaluation sandbox, which has no network and no secrets by design; no native adapter for it exists. This must be decided by the platform
+  owner (what would count as an evaluation of agent behaviour) before such an adapter is built.
