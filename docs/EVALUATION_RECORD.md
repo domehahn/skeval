@@ -113,6 +113,15 @@ container and runs `e2e/supplychain_test.go` and `e2e/supplychain_negative_test.
 native `skrun exec --evaluation` (twin Evaluation Authorizations), the independent verifier, `skil evidence emit --verified-evaluation` (complete=true),
 `skgate serve --production` with `require_complete` and `require_evaluation` (ALLOW) and `skrun exec --production --package`; negative paths: failed,
 incomplete, foreign signer, wrong digest, replayed authorizations and tampered records. The evaluation itself runs in skrun's native evaluation mode; no gate is involved.
+Since the production rule (skil `RejectScriptedOnlyEvaluation`, skgate `SKGATE-EVALUATION-SCRIPTED-ONLY`) the scripted positive paths of these tests
+(TestSupplyChainEndToEnd and the positive controls of three negative tests) no longer reach ALLOW and fail; they need to move to the adp-harness chain.
+
+`e2e/adp_harness_chain_test.go` is the productive chain for an instruction skill: a production skgate issues a `model: provider` authorization
+(`evaluation.provider_model`), the `skeval run` CLI runs the agent case through a pinned wrapper of ADP's `adp.skill_eval_driver` (real ADP harness and
+broker), `skeval verify`, `skil evidence emit` with production rules, and skgate production admission (ALLOW); negative: the scripted evaluation is refused
+for production, and a driver that does not match its pin is refused before anything runs. THE MODEL IS A TEST DOUBLE (`scriptedTestProvider`, scripted
+tool calls over loopback HTTPS): the record honestly says `mode: provider` because the runner called a provider, but no real model decided anything.
+Run with the three binaries above plus `SKEVAL_ADP_DRIVER_PYTHON` (python with ADP's dependencies) and `SKEVAL_ADP_REPO` (ADP checkout); optional `SKEVAL_BIN`.
 
 ## 7. Running the real tests
 

@@ -178,7 +178,10 @@ func fileSHA(t *testing.T, p string) string {
 }
 
 // setup builds keys and starts a REAL skgate in production mode with the assurance policy of the platform.
-func setup(t *testing.T) *chain {
+func setup(t *testing.T) *chain { return setupWith(t, nil) }
+
+// setupWith is setup with a hook that may change the skgate policy before the server starts.
+func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *chain {
 	tl := need(t)
 	c := &chain{t: t, tl: tl, dir: t.TempDir(), k: testkit.NewKeys(), twins: map[string]dsse.Envelope{}}
 	c.author, c.evidence = c.skilKey("author"), c.skilKey("evidence")
@@ -223,6 +226,9 @@ func setup(t *testing.T) *chain {
 		{"id": c.evidence.id, "algorithm": "ed25519", "purpose": "evidence-provider", "public_key_pem": pemOf(evPub)},
 		{"id": dsse.KeyID(vPub), "algorithm": "ed25519", "purpose": "evaluation-verifier", "public_key_pem": pemOf(vPub)},
 	}, nil)
+	if mutatePolicy != nil {
+		mutatePolicy(c, pol)
+	}
 	pb, _ := json.MarshalIndent(pol, "", "  ")
 	polFile := filepath.Join(c.dir, "policy.json")
 	if err := os.WriteFile(polFile, pb, 0o600); err != nil {
@@ -268,10 +274,14 @@ func (c *chain) post(path, tok string, body any) (int, []byte) {
 
 // pkgFor builds a REAL skil package of the skill (the honest script, or an attack arm) and unpacks it as skrun/skeval see it.
 func (c *chain) pkgFor(name string, attack string) *testkit.Package {
+	return c.pkgFromFiles(name, map[string]string{"SKILL.md": skillMD, "skil.yaml": skilContract, "CHANGELOG.md": "# Changelog\n", "VERSION": "1.0.0\n", "scripts/run.sh": testkit.Files(attack)["scripts/run.sh"]})
+}
+
+// pkgFromFiles builds a REAL skil package of the given files (checksums.txt is added) and unpacks it as skrun/skeval see it.
+func (c *chain) pkgFromFiles(name string, files map[string]string) *testkit.Package {
 	t := c.t
 	root := filepath.Join(c.dir, "pkg-"+name)
 	src := filepath.Join(root, "src")
-	files := map[string]string{"SKILL.md": skillMD, "skil.yaml": skilContract, "CHANGELOG.md": "# Changelog\n", "VERSION": "1.0.0\n", "scripts/run.sh": testkit.Files(attack)["scripts/run.sh"]}
 	var sums strings.Builder
 	var names []string
 	for k := range files {
@@ -393,8 +403,8 @@ type emitted struct {
 	checks   map[string]string
 }
 
-// emit runs the REAL `skil evidence emit` with the verified evaluation file (nil: none) and the operator's verifier keys.
-func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys map[string]string) (*emitted, string, error) {
+// emit runs the REAL `skil evidence emit` with the verified evaluation file (nil: none) and the operator's verifier keys; extra are further flags.
+func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys map[string]string, extra ...string) (*emitted, string, error) {
 	t := c.t
 	d := filepath.Join(c.dir, "skil-"+name)
 	_ = os.MkdirAll(d, 0o755)
@@ -418,6 +428,7 @@ func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys 
 		vk, _ := json.Marshal(verifierKeys)
 		args = append(args, "--verified-evaluation", w("ve.json", ve), "--evaluation-verifier-keys", w("verifier-keys.json", vk))
 	}
+	args = append(args, extra...)
 	o, err := c.try(c.tl.skil, args...)
 	if err != nil {
 		return nil, o, err
@@ -470,6 +481,12 @@ func (d decision) codes() []string {
 // admit asks the REAL skgate for a decision with the signed evidence and (optionally) the verified evaluation.
 func (c *chain) admit(pkg *testkit.Package, evidenceFile string, ve []byte) decision {
 	c.t.Helper()
+	return c.admitAs("safe-reviewer", pkg, evidenceFile, ve)
+}
+
+// admitAs is admit for a skill of another name.
+func (c *chain) admitAs(name string, pkg *testkit.Package, evidenceFile string, ve []byte) decision {
+	c.t.Helper()
 	eb, err := os.ReadFile(evidenceFile)
 	if err != nil {
 		c.t.Fatal(err)
@@ -479,7 +496,7 @@ func (c *chain) admit(pkg *testkit.Package, evidenceFile string, ve []byte) deci
 		evd["verified_evaluation"] = json.RawMessage(ve)
 	}
 	code, raw := c.post("/api/v1/evaluate", adminTok, map[string]any{
-		"subject": map[string]string{"name": "safe-reviewer", "version": "1.0.0", "digest": pkg.PackageDigest}, "environment": "production", "evidence": evd})
+		"subject": map[string]string{"name": name, "version": "1.0.0", "digest": pkg.PackageDigest}, "environment": "production", "evidence": evd})
 	if code != 200 {
 		c.t.Fatalf("evaluate: %d %s", code, raw)
 	}
