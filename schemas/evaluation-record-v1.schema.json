@@ -37,7 +37,24 @@
         "adapter": {"enum": ["skeval-scripted", "adp-harness", "stand-in"]},
         "mode": {"enum": ["scripted", "provider"]}, "deterministic": {"type": "boolean"}, "provider": {"type": "string"},
         "model_id": {"type": "string"}, "model_version": {"type": "string"}, "requests": {"type": "integer"},
-        "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "budget_digest": {"type": "string"}
+        "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "budget_digest": {"type": "string"},
+        "binding": {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "provider", "host", "project", "model_ref", "model", "registry_digest", "calls"],
+          "properties": {
+            "kind": {"const": "adp-model-call"}, "provider": {"type": "string"}, "host": {"type": "string"}, "project": {"type": "string"},
+            "model_ref": {"type": "string"}, "model": {"type": "string"}, "registry_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "calls": {"type": "array", "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["seq", "nonce", "output_sha256", "input_tokens", "output_tokens", "attestation"],
+              "properties": {
+                "seq": {"type": "integer", "minimum": 0}, "nonce": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "input_tokens": {"type": "integer", "minimum": 0},
+                "output_tokens": {"type": "integer", "minimum": 0}, "attestation": {"type": "object"}
+              }
+            }}
+          }
+        }
       }
     },
     "isolation": {

@@ -179,7 +179,9 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	model := record.Model{Adapter: adapter, Mode: "scripted", Deterministic: true}
 	if caps.Model == "provider" && cfg.Provider != nil {
 		b := &modelio.Budget{MaxRequests: caps.ModelBudget.MaxRequests, MaxInputTokens: caps.ModelBudget.MaxInputTokens, MaxOutputTokens: caps.ModelBudget.MaxOutputTokens}
-		meter = &modelio.Metered{P: cfg.Provider, B: b}
+		// Every model call carries the nonce derived from this run's authorization digest and its sequence number; attested answers are checked and
+		// bound to the record (ADP docs/architecture/model-call-attestation.md section 3).
+		meter = &modelio.Metered{P: cfg.Provider, B: b, AuthorizationDigest: ea.Digest}
 		model = record.Model{Adapter: adapter, Mode: "provider", Deterministic: false, Provider: cfg.Provider.Name()}
 		model.BudgetDigest, _ = canon.DigestOf(caps.ModelBudget)
 	}
@@ -249,6 +251,7 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	if meter != nil {
 		rec.Model.Requests, rec.Model.InputTokens, rec.Model.OutputTokens = meter.B.Used()
 		rec.Model.ModelID, rec.Model.ModelVersion = meter.ModelID, meter.ModelVersion
+		rec.Model.Binding = meter.Binding()
 	}
 	rec.Summary = record.Summarize(rec.Tests, required)
 	if rec.ObservationsDigest, rec.ResultsDigest, err = record.DeterministicDigests(rec.Tests); err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/evalauth"
 	"github.com/domehahn/skeval/pkg/harness"
+	"github.com/domehahn/skeval/pkg/modelattest"
 	"github.com/domehahn/skeval/pkg/observe"
 	"github.com/domehahn/skeval/pkg/record"
 	"github.com/domehahn/skeval/pkg/sandbox"
@@ -249,6 +250,18 @@ func Verify(in Input) (*Result, error) {
 	} else if rec.Model.Mode != "scripted" || !rec.Model.Deterministic {
 		return nil, refuse("unknown model mode %q", rec.Model.Mode)
 	}
+	// Model-call attestations: a binding is checked in full against the model-provider-attestation trust roots; any failure refuses the record.
+	// Without a binding the record verifies as before but the Verified Evaluation carries no model_binding (a consumer that requires an attested
+	// provider refuses it).
+	var modelBinding *record.VerifiedModelBinding
+	if rec.Model.Binding != nil {
+		if rec.Model.Mode != "provider" {
+			return nil, refuse("a model binding is only valid for model mode provider")
+		}
+		if modelBinding, err = modelattest.Verify(&rec.Model, ea.Digest, in.Trust.Keys(trust.PurposeModelAttestation)); err != nil {
+			return nil, refuse("model binding: %v", err)
+		}
+	}
 
 	// Tests: exactly the spec's cases, in spec order.
 	var cases []*spec.Case
@@ -293,6 +306,10 @@ func Verify(in Input) (*Result, error) {
 			notes = append(notes, fmt.Sprintf("coverage %s/%s: %d required executed cases, policy needs %d", cv.Category, cv.Subcategory, n, cv.MinRequired))
 		}
 	}
+	driverDigest := ""
+	if rec.Harness.Driver != nil {
+		driverDigest = rec.Harness.Driver.Digest
+	}
 	polD, _ := in.Policy.Digest()
 	recD, _ := rec.Digest()
 	life := time.Duration(in.Policy.VerifiedLifetimeSeconds) * time.Second
@@ -301,7 +318,7 @@ func Verify(in Input) (*Result, error) {
 		AuthorizationID: ea.Payload.AuthorizationID, AuthorizationDigest: ea.Digest, TaskID: ea.Payload.TaskID, RunID: ea.Payload.RunID,
 		RunnerKeyID: rec.Runner.KeyID, RunnerIdentity: rec.Runner.Identity, RunnerVersion: rec.Runner.Version, RunnerDigest: rec.Runner.Digest,
 		HarnessDigest: rec.Harness.Digest, IsolationBackend: rec.Isolation.Backend, IsolationBridge: rec.Isolation.Bridge, PolicyDigest: rec.PolicyDigest,
-		VerifierPolicy: polD, ModelMode: rec.Model.Mode, HarnessAdapter: rec.Model.Adapter, Counts: sum.Counts, CoverageSufficient: coverage,
+		VerifierPolicy: polD, ModelMode: rec.Model.Mode, HarnessAdapter: rec.Model.Adapter, DriverDigest: driverDigest, ModelBinding: modelBinding, Counts: sum.Counts, CoverageSufficient: coverage,
 		ExecutedAllRequired: sum.ExecutedAllRequired, Passed: sum.Passed && coverage,
 		ObservationsDigest: rec.ObservationsDigest, ResultsDigest: rec.ResultsDigest,
 		VerifiedAt: in.Now.UTC().Format(time.RFC3339), ExpiresAt: in.Now.UTC().Add(life).Format(time.RFC3339),

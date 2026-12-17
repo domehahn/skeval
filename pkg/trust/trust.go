@@ -17,6 +17,9 @@ const (
 	PurposeRunner         = "evaluation-runner"
 	PurposeVerifier       = "evaluation-verifier"
 	PurposeRuntimeReceipt = "runtime-receipt"
+	// PurposeModelAttestation is the ADP provider service's own key that signs one attestation per model call (ADP
+	// docs/architecture/model-call-attestation.md). It is a production trust root of its own purpose, never shared with another purpose.
+	PurposeModelAttestation = "model-provider-attestation"
 )
 
 // ErrKeyPurposeOverlap is returned when one key is listed under two purposes.
@@ -47,7 +50,7 @@ func Parse(raw []byte) (*Roots, error) {
 	seen := map[string]string{}
 	for _, e := range f.Keys {
 		switch e.Purpose {
-		case PurposeAuthorizer, PurposeRunner, PurposeVerifier, PurposeRuntimeReceipt:
+		case PurposeAuthorizer, PurposeRunner, PurposeVerifier, PurposeRuntimeReceipt, PurposeModelAttestation:
 		default:
 			return nil, fmt.Errorf("trust roots: unknown purpose %q", e.Purpose)
 		}
