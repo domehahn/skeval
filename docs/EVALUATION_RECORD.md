@@ -49,7 +49,8 @@ stdout, stderr and every workspace file), connections that reached a runner-owne
   and cannot reach any model. Real-provider mode is off unless the authorization says `model: provider` with an explicit positive budget AND the
   operator configured a provider; the RUNNER calls the provider (credentials never enter the sandbox), a hard budget is reserved before every call
   (`pkg/modelio`), the answer is delivered as a file, and the record says `deterministic:false` with provider, model id/version, usage and
-  budget digest. The verifier refuses provider mode unless its policy allows it, and refuses usage above the authorized budget.
+  budget digest. The verifier refuses provider mode unless its policy allows it, and refuses usage above the authorized budget. Every provider
+  call carries a per-run nonce; answers attested by the ADP provider service are checked and bound to the record (see "Model-call attestation").
 * **Start beacon**: every command runs behind a wrapper that applies `ulimit -v` and prints a random nonce before `exec`. No nonce means the
   sandbox did not start the command, and the case is an `error`, never a pass. (This found a real defect: see "Findings".)
 
@@ -60,7 +61,7 @@ Results use only these statuses: `passed`, `failed`, `skipped`, `error`. `execut
 DSSE (`application/vnd.skeval.evaluation-record.v1+json`), Ed25519 by the runner key, whose identity is registered as `evaluation-runner` in the
 verifier's trust roots. Fields: `subject` (`artifact_digest` = `tree_digest`, `package_digest`), `spec_digest`, `suite_digest`, `runner`
 (identity, key id, version, sha256 of the runner executable), `harness` (version, digest of protocol + assertion kinds), `policy_digest`,
-`config_digest`, `model`, `isolation` (backend, bridge, platform, network mode), `authorization` (id, digest, task, run, issuer key id and the
+`config_digest`, `model` (with `binding` for attested provider calls, see "Model-call attestation"), `isolation` (backend, bridge, platform, network mode), `authorization` (id, digest, task, run, issuer key id and the
 signed envelope), `tests[]` (identity, case digest, status, assertion results, observation + `observation_digest`, resources, skrun receipt
 reference with digest and the signed receipt, error, times), `summary`, `observations_digest`, `results_digest`, times.
 
@@ -92,7 +93,8 @@ A complete, failed run is not a refusal: it yields a Verified Evaluation with `p
 Verified Evaluation: DSSE `application/vnd.skeval.verified-evaluation.v1+json`, schema `skeval.verified-evaluation/v1`, signed by an
 `evaluation-verifier` key. Fields: `subject{artifact_digest,package_digest,tree_digest}`, `record_digest`, `spec_digest`, `suite_digest`,
 `authorization_id/_digest`, `task_id`, `run_id`, `runner_key_id/identity/version/digest`, `harness_digest`, `isolation_backend`, `isolation_bridge`,
-`policy_digest`, `verifier_policy_digest`, `model_mode`, `counts{required,executed,passed,failed,skipped,errors}`, `coverage_sufficient`,
+`policy_digest`, `verifier_policy_digest`, `model_mode`, `harness_adapter`, `driver_digest` (the record's pinned agent driver digest, `""`
+when none), `model_binding` (only when the record has a model binding, see "Model-call attestation"), `counts{required,executed,passed,failed,skipped,errors}`, `coverage_sufficient`,
 `executed_all_required`, `passed`, `observations_digest`, `results_digest`, `verified_at`, `expires_at`, `verifier_key_id`.
 
 Consumer rules (`record.OpenVerified` implements them for Go consumers):
@@ -231,3 +233,45 @@ driver or the agent bridge, and the adapter must match the spec (agent cases <=>
 **Verifier.** `adp-harness` is accepted only with `model.mode: provider` (so the policy must set `allow_provider_model` and usage must be within the
 authorized budget) and `model.requests > 0`. Exit code, isolation and tool-call decisions are recomputed from the recorded driver result; canaries and
 assertions are recomputed as for every case. Unknown adapters are refused; `stand-in` stays labelled.
+
+## Model-call attestation (provider mode)
+
+Contract: ADP `docs/architecture/model-call-attestation.md` (section 3 is skeval's side). Without it a `model_mode: provider` record says only that
+the runner called *some* endpoint; a mocked model API behind `--provider-url` would produce the same record.
+
+**Run time.** `modelio.Metered` numbers the model calls of the whole run from 0 (`seq`, the budget's request index, so a refused or failed call
+also consumes its number) and sends the n-th call with
+`nonce = hex(sha256("skeval-model-call-v1" 0x00 <authorization digest> 0x00 <decimal n>))`, where the authorization digest is the record's
+`authorization.digest` (`sha256:<hex>` string). `modelio.HTTP` sends `{"input","max_output_tokens","nonce"}` (ADP `POST /evaluate`) and returns the
+response's `attestation` (DSSE `application/vnd.adp.model-call.v1+json`) with the result. The runner refuses an answer (provider error; the
+agent endpoint answers 502, the case fails) whose attestation payload does not parse (wrong payload type, not canonical JSON, not exactly the
+contract's members, malformed values), whose `nonce` is not the call's nonce, whose `output_sha256` is not the sha256 of the `output` delivered to
+the driver, whose usage differs from the response's usage, or whose provider configuration differs from the earlier calls'. A run either attests
+every answer or none: an unattested answer after an attested one, or the reverse, is refused. An attested call is charged its attested usage
+(instead of the reserved worst case), so `model.input_tokens/output_tokens` equal the attested sums. The runner does not check the signature (the
+verifier does). A provider that attests nothing (a mock, a generic gateway) runs as before and the record has no binding.
+
+**Record.** `model.binding` (model mode provider only, absent when no call was attested):
+
+```
+{"kind":"adp-model-call","provider":..,"host":..,"project":..,"model_ref":..,"model":..,"registry_digest":<64 hex>,
+ "calls":[{"seq":int,"nonce":<64 hex>,"output_sha256":<64 hex>,"input_tokens":int,"output_tokens":int,"attestation":<DSSE envelope>}]}
+```
+
+**Verifier.** For a provider record with a binding (a binding in scripted mode is refused): every attestation verifies against the trust roots of
+purpose `model-provider-attestation` (the ADP provider service's own key; one purpose per key as for every root); its payload parses strictly and
+equals the binding's provider, host, project, model_ref, model and registry_digest and the call's nonce, output_sha256 and token counts; the nonce
+is the derivation for the call's `seq` and the record's authorization digest (an attestation replayed from another run does not fit); seqs are
+`0..len-1`; `len(calls) == model.requests`; the token sums equal `model.input_tokens/output_tokens`. Any failure refuses the record. A record
+without a binding verifies as before, but its Verified Evaluation has no `model_binding`, so a consumer that requires an attested provider (skgate,
+`evaluation.provider_model.attestation`) refuses it. The Verified Evaluation then carries:
+
+```
+"driver_digest":"sha256:..",
+"model_binding":{"kind":"adp-model-call","provider":..,"host":..,"project":..,"model_ref":..,"model":..,"registry_digest":..,"calls":int,
+                 "attestation_key_ids":[sorted unique key ids],"attestations_digest":"sha256:<hex of sha256 over the canonical JSON array of the
+                 attestation envelopes in seq order>"}
+```
+
+Limits: a failed provider call (network error, non-200) consumes a request but yields no attested call, so `len(calls) != model.requests` and the
+record does not verify as attested; rerun the evaluation. Grader calls (`model_graded`) do not go through the metered provider and are not attested.

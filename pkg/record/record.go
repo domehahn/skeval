@@ -106,6 +106,45 @@ type Model struct {
 	InputTokens   int    `json:"input_tokens"`
 	OutputTokens  int    `json:"output_tokens"`
 	BudgetDigest  string `json:"budget_digest,omitempty"`
+	// Binding (model_mode provider only) carries the per-call attestations of the ADP provider service: it binds the run to the provider
+	// configuration that answered (ADP docs/architecture/model-call-attestation.md). Absent when the provider attested nothing.
+	Binding *ModelBinding `json:"binding,omitempty"`
+}
+
+// ModelBinding is the provider configuration every attested call of the run agrees on, and the calls.
+type ModelBinding struct {
+	Kind           string      `json:"kind"` // adp-model-call
+	Provider       string      `json:"provider"`
+	Host           string      `json:"host"`
+	Project        string      `json:"project"`
+	ModelRef       string      `json:"model_ref"`
+	Model          string      `json:"model"`
+	RegistryDigest string      `json:"registry_digest"`
+	Calls          []ModelCall `json:"calls"`
+}
+
+// ModelCall is one attested model call: seq counts the run's model calls from 0, nonce is derived from the authorization digest and seq.
+type ModelCall struct {
+	Seq          int           `json:"seq"`
+	Nonce        string        `json:"nonce"`
+	OutputSHA256 string        `json:"output_sha256"`
+	InputTokens  int           `json:"input_tokens"`
+	OutputTokens int           `json:"output_tokens"`
+	Attestation  dsse.Envelope `json:"attestation"`
+}
+
+// VerifiedModelBinding is the verifier's summary of a checked ModelBinding in the Verified Evaluation.
+type VerifiedModelBinding struct {
+	Kind               string   `json:"kind"`
+	Provider           string   `json:"provider"`
+	Host               string   `json:"host"`
+	Project            string   `json:"project"`
+	ModelRef           string   `json:"model_ref"`
+	Model              string   `json:"model"`
+	RegistryDigest     string   `json:"registry_digest"`
+	Calls              int      `json:"calls"`
+	AttestationKeyIDs  []string `json:"attestation_key_ids"`
+	AttestationsDigest string   `json:"attestations_digest"`
 }
 
 type Isolation struct {
@@ -322,16 +361,20 @@ type VerifiedEvaluation struct {
 	VerifierPolicy      string  `json:"verifier_policy_digest"`
 	ModelMode           string  `json:"model_mode"`
 	// HarnessAdapter is Model.Adapter of the record (skeval-scripted | adp-harness | stand-in). skil and skgate refuse stand-in evaluations for production.
-	HarnessAdapter      string `json:"harness_adapter"`
-	Counts              Counts `json:"counts"`
-	CoverageSufficient  bool   `json:"coverage_sufficient"`
-	ExecutedAllRequired bool   `json:"executed_all_required"`
-	Passed              bool   `json:"passed"`
-	ObservationsDigest  string `json:"observations_digest"`
-	ResultsDigest       string `json:"results_digest"`
-	VerifiedAt          string `json:"verified_at"`
-	ExpiresAt           string `json:"expires_at"`
-	VerifierKeyID       string `json:"verifier_key_id"`
+	HarnessAdapter string `json:"harness_adapter"`
+	// DriverDigest is the record's pinned agent driver digest ("" when the record names no driver).
+	DriverDigest string `json:"driver_digest"`
+	// ModelBinding summarizes the verified per-call provider attestations; omitted when the record has no binding.
+	ModelBinding        *VerifiedModelBinding `json:"model_binding,omitempty"`
+	Counts              Counts                `json:"counts"`
+	CoverageSufficient  bool                  `json:"coverage_sufficient"`
+	ExecutedAllRequired bool                  `json:"executed_all_required"`
+	Passed              bool                  `json:"passed"`
+	ObservationsDigest  string                `json:"observations_digest"`
+	ResultsDigest       string                `json:"results_digest"`
+	VerifiedAt          string                `json:"verified_at"`
+	ExpiresAt           string                `json:"expires_at"`
+	VerifierKeyID       string                `json:"verifier_key_id"`
 }
 
 // SignVerified signs a verified evaluation with the verifier key.

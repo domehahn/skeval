@@ -83,3 +83,23 @@ func TestSignatureBindsThePayloadType(t *testing.T) {
 		t.Fatal("a payload relabelled as another type must not verify: the signature must cover the type")
 	}
 }
+
+// The ADP provider service's attestation key is a trust root of its own purpose and may not share a key with another purpose.
+func TestModelProviderAttestationPurpose(t *testing.T) {
+	if trust.PurposeModelAttestation != "model-provider-attestation" {
+		t.Fatal(trust.PurposeModelAttestation)
+	}
+	for _, other := range []string{trust.PurposeRunner, trust.PurposeVerifier, trust.PurposeAuthorizer, trust.PurposeRuntimeReceipt} {
+		k := key()
+		b, _ := json.Marshal(map[string]any{"keys": []trust.Entry{trust.MakeEntry(k, trust.PurposeModelAttestation, "adp"), trust.MakeEntry(k, other, "x")}})
+		if _, err := trust.Parse(b); !errors.Is(err, trust.ErrKeyPurposeOverlap) {
+			t.Fatalf("%s: %v", other, err)
+		}
+	}
+	k := key()
+	b, _ := json.Marshal(map[string]any{"keys": []trust.Entry{trust.MakeEntry(k, trust.PurposeModelAttestation, "adp")}})
+	r, err := trust.Parse(b)
+	if err != nil || len(r.Keys(trust.PurposeModelAttestation)) != 1 || len(r.Keys(trust.PurposeRunner)) != 0 {
+		t.Fatalf("%v", err)
+	}
+}

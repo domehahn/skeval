@@ -246,6 +246,11 @@ func handleVerify(args []string) error {
 	}
 	v := res.Verified
 	fmt.Printf("verified evaluation: %s\nexecuted_all_required=%v coverage_sufficient=%v passed=%v positive=%v counts=%+v\n", *out, v.ExecutedAllRequired, v.CoverageSufficient, v.Passed, v.Positive(), v.Counts)
+	if mb := v.ModelBinding; mb != nil {
+		fmt.Printf("model_binding: provider=%s host=%s model_ref=%s registry_digest=%s calls=%d attestation_keys=%v\n", mb.Provider, mb.Host, mb.ModelRef, mb.RegistryDigest, mb.Calls, mb.AttestationKeyIDs)
+	} else if v.ModelMode == "provider" {
+		fmt.Println("model_binding: none (the provider attested no model call)")
+	}
 	for _, n := range res.Notes {
 		fmt.Println("note:", n)
 	}

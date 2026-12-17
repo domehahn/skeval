@@ -34,6 +34,8 @@ const Environment = "assurance-test"
 
 type Keys struct {
 	Authorizer, Runner, Verifier, Receipt, Assurance, Other ed25519.PrivateKey
+	// Attestor stands in for the ADP provider service's model-provider-attestation key.
+	Attestor ed25519.PrivateKey
 }
 
 func gen() ed25519.PrivateKey {
@@ -42,7 +44,7 @@ func gen() ed25519.PrivateKey {
 }
 
 func NewKeys() *Keys {
-	return &Keys{Authorizer: gen(), Runner: gen(), Verifier: gen(), Receipt: gen(), Assurance: gen(), Other: gen()}
+	return &Keys{Authorizer: gen(), Runner: gen(), Verifier: gen(), Receipt: gen(), Assurance: gen(), Other: gen(), Attestor: gen()}
 }
 
 func pub(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
@@ -53,6 +55,7 @@ func (k *Keys) Roots(t testing.TB) *trust.Roots {
 		trust.MakeEntry(pub(k.Runner), trust.PurposeRunner, "runner-1"),
 		trust.MakeEntry(pub(k.Verifier), trust.PurposeVerifier, "verifier-1"),
 		trust.MakeEntry(pub(k.Receipt), trust.PurposeRuntimeReceipt, "skrun-runtime-1"),
+		trust.MakeEntry(pub(k.Attestor), trust.PurposeModelAttestation, "adp-provider-service"),
 	}})
 	r, err := trust.Parse(b)
 	if err != nil {
