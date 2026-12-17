@@ -8,6 +8,10 @@ package e2e
 //
 // plus the negative paths: failed evaluation, incomplete evaluation, foreign signer, wrong digest, replayed authorizations, tampered records.
 //
+// The productive evaluation (TestSupplyChainEndToEnd and the failed/incomplete/foreign-signer tests) is an adp-harness evaluation: see
+// adp_harness_chain_test.go for its extra inputs (SKEVAL_ADP_*); a scripted evaluation is refused for production since skil RejectScriptedOnlyEvaluation
+// and skgate SKGATE-EVALUATION-SCRIPTED-ONLY.
+//
 // Needs SKEVAL_SKIL_BIN, SKEVAL_SKRUN_BIN and SKEVAL_SKGATE_BIN (skil with the Verified Evaluation adapter, skrun with the prlimit fix, skgate with the
 // Evaluation Issuer) and Linux with a working bubblewrap: scripts/supplychain-test.sh builds and runs all of it in a container.
 
@@ -37,7 +41,6 @@ import (
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/record"
 	"github.com/domehahn/skeval/pkg/runner"
-	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/treedigest"
 	"github.com/domehahn/skeval/pkg/verifier"
 )
@@ -509,27 +512,30 @@ func (c *chain) admitAs(name string, pkg *testkit.Package, evidenceFile string, 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 
+// TestSupplyChainEndToEnd: the productive chain end to end. Since the production rule (skil RejectScriptedOnlyEvaluation, skgate
+// SKGATE-EVALUATION-SCRIPTED-ONLY) the evaluation that admits a skill to production is an adp-harness evaluation, so this test runs on the adp-harness
+// chain of adp_harness_chain_test.go (same env gating; THE MODEL IS THE scriptedTestProvider TEST DOUBLE). The package is the instruction skill
+// notes-summarizer plus the honest scripts/run.sh, which is what the production run executes: the agent evaluation covers the skill's instructions,
+// not that script (no evaluation of this chain executes it; TestADPHarnessChainScriptedEvaluationRefusedInProduction shows that a scripted evaluation
+// of it does not admit).
 func TestSupplyChainEndToEnd(t *testing.T) {
-	c := setup(t)
-	pkg := c.pkgFor("honest", "")
+	c := setupADP(t)
+	files := summarizerFiles(summarizerMD)
+	files["scripts/run.sh"] = testkit.Files("")["scripts/run.sh"]
+	pkg := c.pkgFromFiles("notes-summarizer", files)
 
-	// 1. real evaluation: skeval -> real skrun/bubblewrap in native evaluation mode
-	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
-	if err != nil {
-		t.Fatalf("evaluation: %v\nskgate log: %s", err, c.skgate.log.String())
-	}
-	if ev.rec.Isolation.Backend != "linux-bubblewrap" || ev.rec.Isolation.Bridge != sandbox.BridgeNative {
-		t.Fatalf("isolation: %+v", ev.rec.Isolation)
-	}
+	// 1. real evaluation: skgate provider authorization -> skeval run -> ADP harness + broker, tools in the gVisor sandbox -> skeval verify
+	ev := c.evaluateADP(pkg, "e2e", c.wrapper, c.pin)
+	c.assertGVisor(ev)
 	for _, tr := range ev.rec.Tests {
 		if tr.Status != record.StatusPassed {
 			t.Errorf("%s: %s %s %+v", tr.CaseID, tr.Status, tr.Error, tr.Assertions)
 		}
 	}
-	if !ev.res.Verified.Positive() {
-		t.Fatalf("verified evaluation not positive: %+v %v", ev.res.Verified, ev.res.Notes)
+	if !ev.v.Positive() || ev.v.HarnessAdapter != record.AdapterADPHarness {
+		t.Fatalf("verified evaluation not a positive adp-harness one: %+v\n%s", ev.v, ev.verify)
 	}
-	// the issuer minted nothing but execution authorizations: no admission decision exists yet
+	// the issuer minted nothing but evaluation authorizations: no admission decision exists yet
 	if code, raw := c.get("/api/v1/decisions", adminTok); code != 200 || strings.TrimSpace(string(raw)) != "[]" && strings.TrimSpace(string(raw)) != "null" {
 		t.Fatalf("assurance-mode issuance created admission decisions: %d %s", code, raw)
 	}
@@ -553,15 +559,15 @@ func TestSupplyChainEndToEnd(t *testing.T) {
 	c.must(c.tl.skil, "evidence", "verify", withEval.file, "--trusted-keys", c.writeKeys("signer-keys.json", map[string]string{c.evidence.id: c.evidence.pub}), "--package", pkg.Tgz, "--require-complete", "--require-tree-digest")
 
 	// 3. real skgate --production, require_complete + require_evaluation: ALLOW
-	d := c.admit(pkg, withEval.file, ev.veRaw)
+	d := c.admitAs("notes-summarizer", pkg, withEval.file, ev.veRaw)
 	if d.Decision != "ALLOW" || d.EvalCheck != "executed" || d.TreeDigest != pkg.TreeDigest || len(d.Signed) == 0 || d.EvidenceSource != "signed" {
 		t.Fatalf("not admitted: %+v %v", d, d.codes())
 	}
 	// control: the same complete evidence WITHOUT the verified evaluation is not admitted (require_evaluation), and the incomplete evidence is not either
-	if m := c.admit(pkg, withEval.file, nil); m.Decision != "DENY" || !m.has("SKGATE-EVALUATION-MISSING") {
+	if m := c.admitAs("notes-summarizer", pkg, withEval.file, nil); m.Decision != "DENY" || !m.has("SKGATE-EVALUATION-MISSING") {
 		t.Fatalf("admitted without the verified evaluation: %+v %v", m, m.codes())
 	}
-	if m := c.admit(pkg, noEval.file, ev.veRaw); m.Decision != "DENY" || !m.has("SKGATE-ASSURANCE-INCOMPLETE") {
+	if m := c.admitAs("notes-summarizer", pkg, noEval.file, ev.veRaw); m.Decision != "DENY" || !m.has("SKGATE-ASSURANCE-INCOMPLETE") {
 		t.Fatalf("incomplete evidence admitted: %+v %v", m, m.codes())
 	}
 
