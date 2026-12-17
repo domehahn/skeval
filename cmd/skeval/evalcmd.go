@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/modelio"
 	"github.com/domehahn/skeval/pkg/runner"
 	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/spec"
@@ -111,6 +112,10 @@ func handleRun(args []string) error {
 	out := fs.String("out", "evaluation-record.dsse.json", "signed record output")
 	skrunBin := fs.String("skrun", "skrun", "skrun binary (must support `exec --evaluation`)")
 	receiptKey := fs.String("receipt-key", "", "skrun receipt signing key file (hex 64-byte, 0600); its public key must be a runtime-receipt root")
+	agentDriver := fs.String("agent-driver", "", "absolute path of the agent driver that runs agent cases (run.agent adp-harness) through the ADP agent harness")
+	agentDriverDigest := fs.String("agent-driver-digest", "", "sha256 pin of the agent driver (sha256:<64 hex>); the run is refused when the file differs")
+	providerURL := fs.String("provider-url", "", "model provider endpoint (https); used only when the authorization grants model=provider")
+	providerTokenEnv := fs.String("provider-token-env", "", "name of the environment variable that holds the provider token (the token is never a flag)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -150,13 +155,27 @@ func handleRun(args []string) error {
 			return err
 		}
 	}
+	if (*agentDriver == "") != (*agentDriverDigest == "") {
+		return errors.New("--agent-driver and --agent-driver-digest go together")
+	}
+	var provider modelio.Provider
+	if *providerURL != "" {
+		h := &modelio.HTTP{URL: *providerURL}
+		if *providerTokenEnv != "" {
+			h.Token = os.Getenv(*providerTokenEnv)
+			if h.Token == "" {
+				return fmt.Errorf("environment variable %s (--provider-token-env) is empty", *providerTokenEnv)
+			}
+		}
+		provider = h
+	}
 	ctrl, err := os.MkdirTemp("", "skeval-control-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(ctrl)
 	cfg := &runner.Config{StandIn: *standIn, Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, SkrunAuthorization: sauth, Trust: roots, Environment: *env,
-		ReplayDir: *replay, RunnerKey: rk,
+		ReplayDir: *replay, RunnerKey: rk, Provider: provider, AgentDriver: *agentDriver, AgentDriverDigest: *agentDriverDigest,
 		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, ReceiptKey: rck, ControlDir: ctrl, ReplayDir: *skrunReplay, AuthorizerKeyFile: *authorizerKey,
 			RunnerKeyID: dsse.KeyID(rk.Public().(ed25519.PublicKey))}}
 	rec, signed, err := runner.Run(context.Background(), cfg)

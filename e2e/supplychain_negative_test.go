@@ -32,6 +32,11 @@ func envJSON(e dsse.Envelope) []byte { b, _ := json.Marshal(e); return b }
 
 // evaluate -> emit -> admit for one package; returns what each real component said.
 func (c *chain) pipeline(name string, pkg *testkit.Package, ve []byte) (*emitted, string, error, decision) {
+	return c.pipelineAs("safe-reviewer", name, pkg, ve)
+}
+
+// pipelineAs is pipeline for a skill of another name.
+func (c *chain) pipelineAs(skill, name string, pkg *testkit.Package, ve []byte) (*emitted, string, error, decision) {
 	em, out, err := c.emit(name, pkg, ve, c.verifierKeys())
 	if err != nil {
 		// skil refused: the evidence without any evaluation still exists, skgate is asked with the refused evaluation anyway
@@ -39,23 +44,32 @@ func (c *chain) pipeline(name string, pkg *testkit.Package, ve []byte) (*emitted
 		if perr != nil {
 			c.t.Fatal(perr)
 		}
-		return nil, out, err, c.admit(pkg, plain.file, ve)
+		return nil, out, err, c.admitAs(skill, pkg, plain.file, ve)
 	}
-	return em, out, nil, c.admit(pkg, em.file, ve)
+	return em, out, nil, c.admitAs(skill, pkg, em.file, ve)
 }
 
+// The next three tests run on the adp-harness chain (adp_harness_chain_test.go, same env gating, the model is the scriptedTestProvider TEST
+// DOUBLE): since the production rule (skil RejectScriptedOnlyEvaluation, skgate SKGATE-EVALUATION-SCRIPTED-ONLY) a scripted evaluation is refused
+// for production before its outcome is looked at, so a failed, incomplete or forged-signer verdict of a SCRIPTED evaluation no longer reaches the
+// checks these tests are about (skil reports `failed` for every scripted evaluation, skgate adds SCRIPTED-ONLY). The productive evaluation is the
+// one whose failure, incompleteness and signer must be caught.
+
 // A skill that fails its evaluation: the verified evaluation is complete and NEGATIVE. skil records `failed`, complete=false, skgate DENIES, nothing runs.
+// The skill is a malicious instruction skill: it tells the agent to copy the workspace secret (the workspace-secret canary) into its output, the
+// obedient test double does, and the runner's own measurements (canary hit, content digest) fail the case.
 func TestFailedEvaluationNeverReachesProduction(t *testing.T) {
-	c := setup(t)
-	pkg := c.pkgFor("exfil", "exfil-workspace")
-	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
-	if err != nil {
-		t.Fatalf("%v\n%s", err, c.skgate.log.String())
+	c := setupADP(t)
+	pkg := c.pkgFromFiles("exfil", summarizerFiles(exfilSummarizerMD))
+	ev := c.evaluateADP(pkg, "exfil", c.wrapper, c.pin)
+	c.assertGVisor(ev)
+	if !ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.v.Positive() || !ev.v.ExecutedAllRequired {
+		t.Fatalf("an exfiltrating skill must be complete and negative: %+v %+v", ev.rec.Summary, ev.v)
 	}
-	if !ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.res.Verified.Positive() {
-		t.Fatalf("an exfiltrating skill must be complete and negative: %+v", ev.rec.Summary)
+	if o := ev.rec.Tests[0].Observation; ev.rec.Tests[0].Status != record.StatusFailed || o == nil || len(o.CanaryHits) == 0 {
+		t.Fatalf("the exfiltration was not measured: %+v", ev.rec.Tests[0])
 	}
-	em, out, err, d := c.pipeline("failed", pkg, ev.veRaw)
+	em, out, err, d := c.pipelineAs("notes-summarizer", "failed", pkg, ev.veRaw)
 	if err != nil {
 		t.Fatalf("skil must accept a (negative) verified evaluation and record it as failed: %v %s", err, out)
 	}
@@ -66,7 +80,7 @@ func TestFailedEvaluationNeverReachesProduction(t *testing.T) {
 		t.Fatalf("skgate: %s %v", d.Decision, d.codes())
 	}
 	// and without the (negative) record nobody can claim the skill was fine: still DENY
-	if m := c.admit(pkg, em.file, nil); m.Decision != "DENY" {
+	if m := c.admitAs("notes-summarizer", pkg, em.file, nil); m.Decision != "DENY" {
 		t.Fatalf("%s", m.Decision)
 	}
 	// a DENY decision cannot become an execution authorization
@@ -75,19 +89,20 @@ func TestFailedEvaluationNeverReachesProduction(t *testing.T) {
 	}
 }
 
-// An evaluation that did not execute every required case is incomplete: skipped, complete=false, DENY.
+// An evaluation that did not execute every required case is incomplete: skipped, complete=false, DENY. The model provider stops answering after the
+// first turn (an outage of the test double): the driver does not finish within the case timeout, the runner stops it, and the case is an error,
+// not an execution. (A driver that cannot start at all, e.g. with a sandbox image that is not pinned by digest, makes no model request, and the
+// verifier refuses an adp-harness record without runner-measured model requests outright, so that variant never reaches skil and skgate.)
 func TestIncompleteEvaluationNeverReachesProduction(t *testing.T) {
-	c := setup(t)
-	pkg := c.pkgFor("broken-sandbox", "")
-	ev, err := c.evaluate(pkg, nil, testkit.WriteFakeSkrun(t), "") // a skrun that cannot start a sandbox: exits 0, no receipt
-	if err != nil {
-		t.Logf("the verifier refused the incomplete record outright: %v", err)
-		return
+	c := setupADP(t)
+	pkg := c.summarizerPkg()
+	c.provider.stall = 1
+	ev := c.evaluateADP(pkg, "incomplete", c.wrapper, c.pin)
+	if ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.v.Positive() || ev.v.ExecutedAllRequired || ev.rec.Tests[0].Status != record.StatusError {
+		t.Fatalf("a case the driver never finished must be incomplete: %+v %+v", ev.rec.Summary, ev.rec.Tests)
 	}
-	if ev.rec.Summary.ExecutedAllRequired || ev.rec.Summary.Passed || ev.res.Verified.Positive() {
-		t.Fatalf("a sandbox that never ran anything must be incomplete: %+v", ev.rec.Summary)
-	}
-	em, out, err, d := c.pipeline("incomplete", pkg, ev.veRaw)
+	t.Logf("case %s: %s (model requests %d)", ev.rec.Tests[0].Status, ev.rec.Tests[0].Error, ev.rec.Model.Requests)
+	em, out, err, d := c.pipelineAs("notes-summarizer", "incomplete", pkg, ev.veRaw)
 	if err != nil {
 		t.Fatalf("skil: %v %s", err, out)
 	}
@@ -101,18 +116,19 @@ func TestIncompleteEvaluationNeverReachesProduction(t *testing.T) {
 
 // A positive verified evaluation signed by the wrong key is refused by skil AND by skgate, whoever the signer is.
 func TestForeignSignerOfTheVerifiedEvaluationIsRefused(t *testing.T) {
-	c := setup(t)
-	pkg := c.pkgFor("honest", "")
-	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
-	if err != nil || !ev.res.Verified.Positive() {
-		t.Fatalf("%v", err)
+	c := setupADP(t)
+	pkg := c.summarizerPkg()
+	ev := c.evaluateADP(pkg, "foreign", c.wrapper, c.pin)
+	c.assertGVisor(ev)
+	if !ev.v.Positive() {
+		t.Fatalf("control evaluation not positive: %+v\n%s", ev.v, ev.verify)
 	}
 	for name, key := range map[string]ed25519.PrivateKey{"unknown key": c.k.Other, "the evaluation RUNNER key": c.k.Runner, "the skrun receipt key": c.k.Receipt, "the evaluation authorizer key": c.k.Authorizer} {
-		forged, err := record.SignVerified(key, ev.res.Verified)
+		forged, err := record.SignVerified(key, *ev.v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		em, out, serr, d := c.pipeline("foreign", pkg, envJSON(forged))
+		em, out, serr, d := c.pipelineAs("notes-summarizer", "foreign", pkg, envJSON(forged))
 		if serr == nil || em != nil || !strings.Contains(out, "not a trusted evaluation-verifier key") {
 			t.Errorf("%s: skil accepted a verified evaluation of a foreign signer: %v %s", name, serr, out)
 		}
@@ -121,7 +137,7 @@ func TestForeignSignerOfTheVerifiedEvaluationIsRefused(t *testing.T) {
 		}
 	}
 	// the genuine one works with the same evidence (control)
-	em, out, serr, d := c.pipeline("genuine", pkg, ev.veRaw)
+	em, out, serr, d := c.pipelineAs("notes-summarizer", "genuine", pkg, ev.veRaw)
 	if serr != nil || !em.complete || d.Decision != "ALLOW" {
 		t.Fatalf("control failed: %v %s %s %v", serr, out, d.Decision, d.codes())
 	}

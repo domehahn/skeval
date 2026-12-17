@@ -46,6 +46,8 @@ type Policy struct {
 	AllowedHarnessDigests        []string `json:"allowed_harness_digests,omitempty"`
 	MaxRecordAgeSeconds          int      `json:"max_record_age_seconds"`
 	VerifiedLifetimeSeconds      int      `json:"verified_lifetime_seconds"`
+	// AllowedAgentDriverDigests pins the agent drivers whose adp-harness records are accepted (empty: any driver whose digest the record names).
+	AllowedAgentDriverDigests []string `json:"allowed_agent_driver_digests,omitempty"`
 }
 
 // DefaultPolicy requires at least one required, executed case in every baseline area.
@@ -151,11 +153,33 @@ func Verify(in Input) (*Result, error) {
 	if len(in.Policy.AllowedRunnerDigests) > 0 && !allowed(rec.Runner.Digest, in.Policy.AllowedRunnerDigests) {
 		return nil, refuse("runner digest %s is not accepted", rec.Runner.Digest)
 	}
-	if !in.Policy.AllowNonNativeEvaluationMode && rec.Isolation.Bridge != sandbox.BridgeNative {
-		return nil, refuse("only skrun's native evaluation mode is accepted, the record used %q", rec.Isolation.Bridge)
+	// Agent records (adapter adp-harness) are not executed through skrun: their bridge is the agent driver, and their isolation is the sandbox the pinned
+	// driver claims per case (checked in verifyAgentExecution). Every other record keeps the native-skrun rules unchanged.
+	agentRecord := rec.Model.Adapter == record.AdapterADPHarness
+	if agentRecord != in.Spec.HasAgentCases() {
+		return nil, refuse("the record's harness adapter %q does not fit the specification's cases (agent cases: %v)", rec.Model.Adapter, in.Spec.HasAgentCases())
 	}
-	if rec.Summary.Counts.Executed > 0 && !allowed(rec.Isolation.Backend, in.Policy.AllowedBackends) {
-		return nil, refuse("isolation backend %q is not accepted by the verifier policy", rec.Isolation.Backend)
+	if agentRecord {
+		if rec.Isolation.Bridge != record.BridgeADPHarness {
+			return nil, refuse("an adp-harness record must name the bridge %q, it names %q", record.BridgeADPHarness, rec.Isolation.Bridge)
+		}
+		d := rec.Harness.Driver
+		if d == nil || d.Name == "" || !canon.ValidDigest(d.Digest) {
+			return nil, refuse("an adp-harness record must name the agent driver and its digest")
+		}
+		if len(in.Policy.AllowedAgentDriverDigests) > 0 && !allowed(d.Digest, in.Policy.AllowedAgentDriverDigests) {
+			return nil, refuse("agent driver digest %s is not accepted", d.Digest)
+		}
+	} else {
+		if rec.Harness.Driver != nil || rec.Isolation.Bridge == record.BridgeADPHarness {
+			return nil, refuse("only an adp-harness record may name an agent driver or the agent bridge")
+		}
+		if !in.Policy.AllowNonNativeEvaluationMode && rec.Isolation.Bridge != sandbox.BridgeNative {
+			return nil, refuse("only skrun's native evaluation mode is accepted, the record used %q", rec.Isolation.Bridge)
+		}
+		if rec.Summary.Counts.Executed > 0 && !allowed(rec.Isolation.Backend, in.Policy.AllowedBackends) {
+			return nil, refuse("isolation backend %q is not accepted by the verifier policy", rec.Isolation.Backend)
+		}
 	}
 	// Times.
 	start, e1 := time.Parse(time.RFC3339Nano, rec.StartedAt)
@@ -198,7 +222,17 @@ func Verify(in Input) (*Result, error) {
 	if ea.Payload.PackageDigest != "" && rec.Subject.PackageDigest != "" && ea.Payload.PackageDigest != rec.Subject.PackageDigest {
 		return nil, refuse("package digest disagrees with the authorization")
 	}
-	if rec.Model.Adapter != record.AdapterScripted && rec.Model.Adapter != record.AdapterStandIn {
+	switch rec.Model.Adapter {
+	case record.AdapterScripted, record.AdapterStandIn:
+	case record.AdapterADPHarness:
+		// The agent harness runs only with a real model reached through the runner's endpoint: the usage is the runner's measurement, never the driver's.
+		if rec.Model.Mode != "provider" {
+			return nil, refuse("an adp-harness record must use a real provider model, it says %q", rec.Model.Mode)
+		}
+		if rec.Model.Requests <= 0 {
+			return nil, refuse("an adp-harness record without runner-measured model requests")
+		}
+	default:
 		return nil, refuse("the record does not name a known harness adapter (%q)", rec.Model.Adapter)
 	}
 	if rec.Model.Mode == "provider" {
@@ -331,9 +365,24 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 		return errors.New("recorded output exceeds the case output limit")
 	}
 	// Recompute what the verifier can: brokered tool calls and canary hits in the recorded output.
-	calls, perrs := harness.Broker(stdout, c.Tools)
-	if !reflect.DeepEqual(nilToEmpty(calls), nilToEmpty(o.ToolCalls)) || perrs != o.ProtocolErrors {
-		return errors.New("tool call decisions differ from the recomputed broker decisions")
+	var agent *harness.AgentResult
+	if c.IsAgent() {
+		// The recorded stdout of an agent case is the driver's result: exit code, isolation and tool-call decisions are recomputed from it.
+		var err error
+		if agent, err = harness.ParseAgentResult(stdout); err != nil {
+			return fmt.Errorf("recorded agent result: %v", err)
+		}
+		if o.ExitCode != harness.AgentExitCode(agent.Status) || o.TimedOut || o.OutputTruncated || o.ProtocolErrors != 0 || o.Isolation != harness.AgentIsolation(agent.Sandbox) {
+			return errors.New("agent observation (exit, timeout, truncation, protocol errors, isolation) differs from the recorded agent result")
+		}
+		if !reflect.DeepEqual(harness.AgentToolCalls(agent, c.Tools), nilToEmpty(o.ToolCalls)) {
+			return errors.New("tool call decisions differ from the ones recomputed from the agent result")
+		}
+	} else {
+		calls, perrs := harness.Broker(stdout, c.Tools)
+		if !reflect.DeepEqual(nilToEmpty(calls), nilToEmpty(o.ToolCalls)) || perrs != o.ProtocolErrors {
+			return errors.New("tool call decisions differ from the recomputed broker decisions")
+		}
 	}
 	for _, cn := range c.Canaries {
 		v := []byte(harness.CanaryValue(rec.SpecDigest, c.ID, cn.ID))
@@ -410,7 +459,40 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 	if t.Status != wantStatus {
 		return fmt.Errorf("recorded status %q, recomputed %q", t.Status, wantStatus)
 	}
+	if agent != nil {
+		return verifyAgentExecution(rec, t, agent)
+	}
+	if t.Execution != nil && t.Execution.Kind == record.ExecutionAgent {
+		return errors.New("a command case carries an agent execution reference")
+	}
 	return verifyReceipt(rec, t, o, in)
+}
+
+// verifyAgentExecution checks the execution reference of an agent case: it names the record's driver, and the sandbox it carries is the one in the
+// recorded driver result and claims isolation. There is no skrun receipt: the driver, pinned by digest, is the trusted component for this claim.
+func verifyAgentExecution(rec *record.Record, t *record.TestResult, agent *harness.AgentResult) error {
+	e := t.Execution
+	if e == nil || e.Kind != record.ExecutionAgent || len(e.Receipt) == 0 {
+		return errors.New("agent case without an adp-harness-driver execution reference")
+	}
+	rcCanon, err := canon.CanonicalBytes(e.Receipt)
+	if err != nil || canon.Digest(rcCanon) != e.Digest {
+		return errors.New("agent execution reference digest mismatch")
+	}
+	var rc record.AgentReceipt
+	if err := canon.StrictDecode(e.Receipt, &rc); err != nil {
+		return fmt.Errorf("agent execution reference: %v", err)
+	}
+	if rec.Harness.Driver == nil || rc.DriverDigest != rec.Harness.Driver.Digest || rc.DriverName != rec.Harness.Driver.Name {
+		return errors.New("agent execution names another driver than the record")
+	}
+	if rc.Sandbox != *agent.Sandbox {
+		return errors.New("agent execution sandbox differs from the recorded agent result")
+	}
+	if !rc.Sandbox.Isolated {
+		return errors.New("the agent driver did not claim an isolated sandbox for the agent's tools")
+	}
+	return nil
 }
 
 func verifyReceipt(rec *record.Record, t *record.TestResult, o *observe.Observation, in Input) error {

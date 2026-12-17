@@ -25,13 +25,16 @@
     },
     "harness": {
       "type": "object", "additionalProperties": false, "required": ["version", "digest"],
-      "properties": {"version": {"type": "string"}, "digest": {"$ref": "#/$defs/digest"}}
+      "properties": {"version": {"type": "string"}, "digest": {"$ref": "#/$defs/digest"},
+        "driver": {"type": "object", "additionalProperties": false, "required": ["name", "digest"], "description": "agent driver (adapter adp-harness only)",
+          "properties": {"name": {"type": "string", "minLength": 1}, "digest": {"$ref": "#/$defs/digest"}}}}
     },
     "policy_digest": {"$ref": "#/$defs/digest"},
     "config_digest": {"$ref": "#/$defs/digest"},
     "model": {
       "type": "object", "required": ["mode", "deterministic", "requests", "input_tokens", "output_tokens"],
       "properties": {
+        "adapter": {"enum": ["skeval-scripted", "adp-harness", "stand-in"]},
         "mode": {"enum": ["scripted", "provider"]}, "deterministic": {"type": "boolean"}, "provider": {"type": "string"},
         "model_id": {"type": "string"}, "model_version": {"type": "string"}, "requests": {"type": "integer"},
         "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "budget_digest": {"type": "string"}
@@ -39,8 +42,9 @@
     },
     "isolation": {
       "type": "object", "required": ["backend", "bridge", "platform", "network_mode", "stub_model_endpoint"],
-      "properties": {"backend": {"type": "string"}, "bridge": {"enum": ["skrun-production-envelope", "skrun-evaluation-mode"]},
-        "platform": {"type": "string"}, "network_mode": {"enum": ["none"]}, "stub_model_endpoint": {"enum": ["none", "file-delivery"]}}
+      "properties": {"backend": {"type": "string"}, "bridge": {"enum": ["skrun-production-envelope", "skrun-evaluation-mode", "adp-harness-driver"]},
+        "platform": {"type": "string"}, "network_mode": {"enum": ["none", "driver-declared"]},
+        "stub_model_endpoint": {"enum": ["none", "file-delivery", "runner-loopback"]}}
     },
     "authorization": {
       "type": "object", "required": ["id", "digest", "task_id", "run_id", "issuer_key_id", "envelope"],

@@ -34,4 +34,7 @@ skeval gen --skill "git-reviewer" --tools "git_diff,git_commit"
 `skeval gen` only generates test cases; nothing is executed or passed by it. `skeval run` executes a versioned specification
 (`skeval.spec/v1`) against an artifact tree inside skrun's sandbox, evaluates deterministic assertions OUTSIDE the skill over recorded
 observations, and signs an Evaluation Record. `skeval verify` is the independent verifier; only its output may feed evidence signing.
-A skill never decides its own result. See `docs/EVALUATION_RECORD.md` and `docs/EVALUATION_AUTHORIZATION.md`.
+A skill never decides its own result. Cases run either as a sandboxed command (harness adapter `skeval-scripted`) or, with `run.agent:
+"adp-harness"`, through ADP's real agent harness with a real model via a pinned driver (`--agent-driver`, `--agent-driver-digest`; adapter
+`adp-harness`); the model is reached only through a runner-owned loopback endpoint under the authorized budget. See `docs/EVALUATION_RECORD.md`
+and `docs/EVALUATION_AUTHORIZATION.md`.

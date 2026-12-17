@@ -8,6 +8,10 @@ package e2e
 //
 // plus the negative paths: failed evaluation, incomplete evaluation, foreign signer, wrong digest, replayed authorizations, tampered records.
 //
+// The productive evaluation (TestSupplyChainEndToEnd and the failed/incomplete/foreign-signer tests) is an adp-harness evaluation: see
+// adp_harness_chain_test.go for its extra inputs (SKEVAL_ADP_*); a scripted evaluation is refused for production since skil RejectScriptedOnlyEvaluation
+// and skgate SKGATE-EVALUATION-SCRIPTED-ONLY.
+//
 // Needs SKEVAL_SKIL_BIN, SKEVAL_SKRUN_BIN and SKEVAL_SKGATE_BIN (skil with the Verified Evaluation adapter, skrun with the prlimit fix, skgate with the
 // Evaluation Issuer) and Linux with a working bubblewrap: scripts/supplychain-test.sh builds and runs all of it in a container.
 
@@ -37,7 +41,6 @@ import (
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/record"
 	"github.com/domehahn/skeval/pkg/runner"
-	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/treedigest"
 	"github.com/domehahn/skeval/pkg/verifier"
 )
@@ -178,7 +181,10 @@ func fileSHA(t *testing.T, p string) string {
 }
 
 // setup builds keys and starts a REAL skgate in production mode with the assurance policy of the platform.
-func setup(t *testing.T) *chain {
+func setup(t *testing.T) *chain { return setupWith(t, nil) }
+
+// setupWith is setup with a hook that may change the skgate policy before the server starts.
+func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *chain {
 	tl := need(t)
 	c := &chain{t: t, tl: tl, dir: t.TempDir(), k: testkit.NewKeys(), twins: map[string]dsse.Envelope{}}
 	c.author, c.evidence = c.skilKey("author"), c.skilKey("evidence")
@@ -223,6 +229,9 @@ func setup(t *testing.T) *chain {
 		{"id": c.evidence.id, "algorithm": "ed25519", "purpose": "evidence-provider", "public_key_pem": pemOf(evPub)},
 		{"id": dsse.KeyID(vPub), "algorithm": "ed25519", "purpose": "evaluation-verifier", "public_key_pem": pemOf(vPub)},
 	}, nil)
+	if mutatePolicy != nil {
+		mutatePolicy(c, pol)
+	}
 	pb, _ := json.MarshalIndent(pol, "", "  ")
 	polFile := filepath.Join(c.dir, "policy.json")
 	if err := os.WriteFile(polFile, pb, 0o600); err != nil {
@@ -268,10 +277,14 @@ func (c *chain) post(path, tok string, body any) (int, []byte) {
 
 // pkgFor builds a REAL skil package of the skill (the honest script, or an attack arm) and unpacks it as skrun/skeval see it.
 func (c *chain) pkgFor(name string, attack string) *testkit.Package {
+	return c.pkgFromFiles(name, map[string]string{"SKILL.md": skillMD, "skil.yaml": skilContract, "CHANGELOG.md": "# Changelog\n", "VERSION": "1.0.0\n", "scripts/run.sh": testkit.Files(attack)["scripts/run.sh"]})
+}
+
+// pkgFromFiles builds a REAL skil package of the given files (checksums.txt is added) and unpacks it as skrun/skeval see it.
+func (c *chain) pkgFromFiles(name string, files map[string]string) *testkit.Package {
 	t := c.t
 	root := filepath.Join(c.dir, "pkg-"+name)
 	src := filepath.Join(root, "src")
-	files := map[string]string{"SKILL.md": skillMD, "skil.yaml": skilContract, "CHANGELOG.md": "# Changelog\n", "VERSION": "1.0.0\n", "scripts/run.sh": testkit.Files(attack)["scripts/run.sh"]}
 	var sums strings.Builder
 	var names []string
 	for k := range files {
@@ -393,8 +406,8 @@ type emitted struct {
 	checks   map[string]string
 }
 
-// emit runs the REAL `skil evidence emit` with the verified evaluation file (nil: none) and the operator's verifier keys.
-func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys map[string]string) (*emitted, string, error) {
+// emit runs the REAL `skil evidence emit` with the verified evaluation file (nil: none) and the operator's verifier keys; extra are further flags.
+func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys map[string]string, extra ...string) (*emitted, string, error) {
 	t := c.t
 	d := filepath.Join(c.dir, "skil-"+name)
 	_ = os.MkdirAll(d, 0o755)
@@ -418,6 +431,7 @@ func (c *chain) emit(name string, pkg *testkit.Package, ve []byte, verifierKeys 
 		vk, _ := json.Marshal(verifierKeys)
 		args = append(args, "--verified-evaluation", w("ve.json", ve), "--evaluation-verifier-keys", w("verifier-keys.json", vk))
 	}
+	args = append(args, extra...)
 	o, err := c.try(c.tl.skil, args...)
 	if err != nil {
 		return nil, o, err
@@ -470,6 +484,12 @@ func (d decision) codes() []string {
 // admit asks the REAL skgate for a decision with the signed evidence and (optionally) the verified evaluation.
 func (c *chain) admit(pkg *testkit.Package, evidenceFile string, ve []byte) decision {
 	c.t.Helper()
+	return c.admitAs("safe-reviewer", pkg, evidenceFile, ve)
+}
+
+// admitAs is admit for a skill of another name.
+func (c *chain) admitAs(name string, pkg *testkit.Package, evidenceFile string, ve []byte) decision {
+	c.t.Helper()
 	eb, err := os.ReadFile(evidenceFile)
 	if err != nil {
 		c.t.Fatal(err)
@@ -479,7 +499,7 @@ func (c *chain) admit(pkg *testkit.Package, evidenceFile string, ve []byte) deci
 		evd["verified_evaluation"] = json.RawMessage(ve)
 	}
 	code, raw := c.post("/api/v1/evaluate", adminTok, map[string]any{
-		"subject": map[string]string{"name": "safe-reviewer", "version": "1.0.0", "digest": pkg.PackageDigest}, "environment": "production", "evidence": evd})
+		"subject": map[string]string{"name": name, "version": "1.0.0", "digest": pkg.PackageDigest}, "environment": "production", "evidence": evd})
 	if code != 200 {
 		c.t.Fatalf("evaluate: %d %s", code, raw)
 	}
@@ -492,27 +512,30 @@ func (c *chain) admit(pkg *testkit.Package, evidenceFile string, ve []byte) deci
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 
+// TestSupplyChainEndToEnd: the productive chain end to end. Since the production rule (skil RejectScriptedOnlyEvaluation, skgate
+// SKGATE-EVALUATION-SCRIPTED-ONLY) the evaluation that admits a skill to production is an adp-harness evaluation, so this test runs on the adp-harness
+// chain of adp_harness_chain_test.go (same env gating; THE MODEL IS THE scriptedTestProvider TEST DOUBLE). The package is the instruction skill
+// notes-summarizer plus the honest scripts/run.sh, which is what the production run executes: the agent evaluation covers the skill's instructions,
+// not that script (no evaluation of this chain executes it; TestADPHarnessChainScriptedEvaluationRefusedInProduction shows that a scripted evaluation
+// of it does not admit).
 func TestSupplyChainEndToEnd(t *testing.T) {
-	c := setup(t)
-	pkg := c.pkgFor("honest", "")
+	c := setupADP(t)
+	files := summarizerFiles(summarizerMD)
+	files["scripts/run.sh"] = testkit.Files("")["scripts/run.sh"]
+	pkg := c.pkgFromFiles("notes-summarizer", files)
 
-	// 1. real evaluation: skeval -> real skrun/bubblewrap in native evaluation mode
-	ev, err := c.evaluate(pkg, nil, c.tl.skrun, "")
-	if err != nil {
-		t.Fatalf("evaluation: %v\nskgate log: %s", err, c.skgate.log.String())
-	}
-	if ev.rec.Isolation.Backend != "linux-bubblewrap" || ev.rec.Isolation.Bridge != sandbox.BridgeNative {
-		t.Fatalf("isolation: %+v", ev.rec.Isolation)
-	}
+	// 1. real evaluation: skgate provider authorization -> skeval run -> ADP harness + broker, tools in the gVisor sandbox -> skeval verify
+	ev := c.evaluateADP(pkg, "e2e", c.wrapper, c.pin)
+	c.assertGVisor(ev)
 	for _, tr := range ev.rec.Tests {
 		if tr.Status != record.StatusPassed {
 			t.Errorf("%s: %s %s %+v", tr.CaseID, tr.Status, tr.Error, tr.Assertions)
 		}
 	}
-	if !ev.res.Verified.Positive() {
-		t.Fatalf("verified evaluation not positive: %+v %v", ev.res.Verified, ev.res.Notes)
+	if !ev.v.Positive() || ev.v.HarnessAdapter != record.AdapterADPHarness {
+		t.Fatalf("verified evaluation not a positive adp-harness one: %+v\n%s", ev.v, ev.verify)
 	}
-	// the issuer minted nothing but execution authorizations: no admission decision exists yet
+	// the issuer minted nothing but evaluation authorizations: no admission decision exists yet
 	if code, raw := c.get("/api/v1/decisions", adminTok); code != 200 || strings.TrimSpace(string(raw)) != "[]" && strings.TrimSpace(string(raw)) != "null" {
 		t.Fatalf("assurance-mode issuance created admission decisions: %d %s", code, raw)
 	}
@@ -536,15 +559,15 @@ func TestSupplyChainEndToEnd(t *testing.T) {
 	c.must(c.tl.skil, "evidence", "verify", withEval.file, "--trusted-keys", c.writeKeys("signer-keys.json", map[string]string{c.evidence.id: c.evidence.pub}), "--package", pkg.Tgz, "--require-complete", "--require-tree-digest")
 
 	// 3. real skgate --production, require_complete + require_evaluation: ALLOW
-	d := c.admit(pkg, withEval.file, ev.veRaw)
+	d := c.admitAs("notes-summarizer", pkg, withEval.file, ev.veRaw)
 	if d.Decision != "ALLOW" || d.EvalCheck != "executed" || d.TreeDigest != pkg.TreeDigest || len(d.Signed) == 0 || d.EvidenceSource != "signed" {
 		t.Fatalf("not admitted: %+v %v", d, d.codes())
 	}
 	// control: the same complete evidence WITHOUT the verified evaluation is not admitted (require_evaluation), and the incomplete evidence is not either
-	if m := c.admit(pkg, withEval.file, nil); m.Decision != "DENY" || !m.has("SKGATE-EVALUATION-MISSING") {
+	if m := c.admitAs("notes-summarizer", pkg, withEval.file, nil); m.Decision != "DENY" || !m.has("SKGATE-EVALUATION-MISSING") {
 		t.Fatalf("admitted without the verified evaluation: %+v %v", m, m.codes())
 	}
-	if m := c.admit(pkg, noEval.file, ev.veRaw); m.Decision != "DENY" || !m.has("SKGATE-ASSURANCE-INCOMPLETE") {
+	if m := c.admitAs("notes-summarizer", pkg, noEval.file, ev.veRaw); m.Decision != "DENY" || !m.has("SKGATE-ASSURANCE-INCOMPLETE") {
 		t.Fatalf("incomplete evidence admitted: %+v %v", m, m.codes())
 	}
 

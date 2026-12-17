@@ -97,3 +97,40 @@ func TestACaseNeedsADeterministicAssertion(t *testing.T) {
 		t.Fatalf("a model-graded assertion must never stand alone: %v", err)
 	}
 }
+
+func TestAgentCaseRules(t *testing.T) {
+	if err := testkit.HappyAgentSpec("a").Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// an existing command spec keeps its digest: the new members are omitted when empty
+	raw := string(baselineJSON(t))
+	if strings.Contains(raw, `"agent"`) || strings.Contains(raw, `"max_turns"`) {
+		t.Fatal("command specs must serialize without the agent members")
+	}
+	for name, mut := range map[string]func(s *spec.Spec){
+		"command and agent":  func(s *spec.Spec) { s.Suites[0].Cases[0].Run.Command = "sh" },
+		"neither":            func(s *spec.Spec) { s.Suites[0].Cases[0].Run.Agent = "" },
+		"unknown agent":      func(s *spec.Spec) { s.Suites[0].Cases[0].Run.Agent = "other-harness" },
+		"args":               func(s *spec.Spec) { s.Suites[0].Cases[0].Run.Args = []string{"x"} },
+		"no workspace write": func(s *spec.Spec) { s.Suites[0].Cases[0].Run.WorkspaceWrite = false },
+		"no prompt":          func(s *spec.Spec) { s.Suites[0].Cases[0].Input.Prompt = " " },
+		"model script": func(s *spec.Spec) {
+			s.Suites[0].Cases[0].Input.ModelScript = []spec.ModelTurn{{Role: "user", Content: "x"}}
+		},
+		"max turns too large": func(s *spec.Spec) { s.Suites[0].Cases[0].Limits.MaxTurns = 1000 },
+		"mixed with command": func(s *spec.Spec) {
+			s.Suites[0].Cases = append(s.Suites[0].Cases, testkit.BaselineSpec("a").Suites[0].Cases[0])
+		},
+	} {
+		s := testkit.HappyAgentSpec("a")
+		mut(s)
+		if err := s.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	s := testkit.BaselineSpec("a")
+	s.Suites[0].Cases[0].Limits.MaxTurns = 3
+	if err := s.Validate(); err == nil {
+		t.Error("max_turns on a command case accepted")
+	}
+}

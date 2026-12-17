@@ -45,14 +45,54 @@ type Runner struct {
 type Harness struct {
 	Version string `json:"version"`
 	Digest  string `json:"digest"` // protocol + assertion engine description digest
+	// Driver is the pinned agent driver that executed the agent cases (adapter adp-harness only).
+	Driver *Driver `json:"driver,omitempty"`
 }
+
+// Driver identifies the agent driver executable: its base name and the sha256 the runner checked against its configured pin before running it.
+type Driver struct {
+	Name   string `json:"name"`
+	Digest string `json:"digest"`
+}
+
+// AgentReceipt is the execution reference of an agent case (Execution.Kind ExecutionAgent): the driver that ran it and the sandbox it claims.
+type AgentReceipt struct {
+	DriverName   string       `json:"driver_name"`
+	DriverDigest string       `json:"driver_digest"`
+	Sandbox      AgentSandbox `json:"sandbox"`
+}
+
+// AgentSandbox is the agent driver's claim about where the agent's tools ran (a claim of the pinned driver, not a runner measurement).
+type AgentSandbox struct {
+	Runner   string `json:"runner"`
+	Runtime  string `json:"runtime"`
+	Image    string `json:"image"`
+	Isolated bool   `json:"isolated"`
+}
+
+// Execution kinds.
+const (
+	ExecutionSkrun = "skrun-receipt"
+	ExecutionAgent = "adp-harness-driver"
+)
+
+// Isolation values of an adp-harness record: the cases are not executed through skrun.
+const (
+	BridgeADPHarness    = "adp-harness-driver"
+	StubModelLoopback   = "runner-loopback"
+	NetworkDriverClaims = "driver-declared"
+)
 
 // Harness adapters: what stood in for the agent harness of the evaluated skill. AdapterScripted is skeval's own deterministic tool-call harness around
 // the skill's real code in the real sandbox (it is NOT the ADP agent harness; no agent or model decides anything). AdapterStandIn labels any evaluation
 // driven by something less than that (a test double, a fake agent): consumers refuse it for production.
+//
+// AdapterADPHarness: the cases were executed by the ADP agent harness (multi-turn tool loop) with a real model, through the pinned agent driver. The
+// model is reached only through the runner's loopback endpoint, so credentials, budget and usage stay with the runner.
 const (
-	AdapterScripted = "skeval-scripted"
-	AdapterStandIn  = "stand-in"
+	AdapterScripted   = "skeval-scripted"
+	AdapterStandIn    = "stand-in"
+	AdapterADPHarness = "adp-harness"
 )
 
 type Model struct {
@@ -108,7 +148,7 @@ type ModelGraded struct {
 }
 
 type Execution struct {
-	Kind    string          `json:"kind"` // skrun-receipt
+	Kind    string          `json:"kind"` // skrun-receipt | adp-harness-driver
 	ID      string          `json:"id,omitempty"`
 	Digest  string          `json:"digest,omitempty"`
 	Receipt json.RawMessage `json:"receipt,omitempty"`
@@ -281,7 +321,7 @@ type VerifiedEvaluation struct {
 	PolicyDigest        string  `json:"policy_digest"`
 	VerifierPolicy      string  `json:"verifier_policy_digest"`
 	ModelMode           string  `json:"model_mode"`
-	// HarnessAdapter is Model.Adapter of the record (skeval-scripted | stand-in). skil and skgate refuse stand-in evaluations for production.
+	// HarnessAdapter is Model.Adapter of the record (skeval-scripted | adp-harness | stand-in). skil and skgate refuse stand-in evaluations for production.
 	HarnessAdapter      string `json:"harness_adapter"`
 	Counts              Counts `json:"counts"`
 	CoverageSufficient  bool   `json:"coverage_sufficient"`

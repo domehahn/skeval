@@ -75,6 +75,11 @@ type Config struct {
 	Provider modelio.Provider
 	Grader   modelio.Provider
 
+	// AgentDriver is the absolute path of the agent driver executable that runs agent cases (run.agent adp-harness) through the ADP agent harness;
+	// AgentDriverDigest is its sha256 pin. The runner refuses to run when the file does not match the pin, and executes a private copy it checked.
+	AgentDriver       string
+	AgentDriverDigest string
+
 	Now func() time.Time
 }
 
@@ -146,10 +151,30 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	if cfg.Provider != nil && caps.Model != "provider" {
 		return nil, nil, errors.New("a provider is configured but the authorization grants scripted models only")
 	}
+	agentSpec := cfg.Spec.HasAgentCases()
+	var drv *agentDriver
+	if agentSpec {
+		// Agent cases run only with a real model under the authorization's budget: there is no fallback to a scripted model or a stand-in.
+		switch {
+		case cfg.StandIn:
+			return nil, nil, errors.New("agent cases run the ADP agent harness; they cannot be labelled stand-in")
+		case caps.Model != "provider" || caps.ModelBudget == nil:
+			return nil, nil, errors.New("agent cases need an authorization with model=provider and a model budget")
+		case cfg.Provider == nil:
+			return nil, nil, errors.New("agent cases need a configured model provider")
+		}
+		if drv, err = prepareDriver(cfg); err != nil {
+			return nil, nil, err
+		}
+		defer drv.close()
+	}
 	var meter *modelio.Metered
 	adapter := record.AdapterScripted
 	if cfg.StandIn {
 		adapter = record.AdapterStandIn
+	}
+	if agentSpec {
+		adapter = record.AdapterADPHarness
 	}
 	model := record.Model{Adapter: adapter, Mode: "scripted", Deterministic: true}
 	if caps.Model == "provider" && cfg.Provider != nil {
@@ -175,13 +200,19 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 	}
 
 	policyDigest, _ := canon.DigestOf(map[string]any{"capabilities": caps, "sandbox": cfg.Sandbox.Name(), "harness": harness.Digest()})
-	configDigest, _ := canon.DigestOf(map[string]any{"environment": cfg.Environment, "model_mode": model.Mode, "grader": cfg.Grader != nil, "spec": specDigest})
+	configIn := map[string]any{"environment": cfg.Environment, "model_mode": model.Mode, "grader": cfg.Grader != nil, "spec": specDigest}
+	harnessID := record.Harness{Version: record.HarnessVersion, Digest: harness.Digest()}
+	if drv != nil {
+		configIn["agent_driver"] = drv.digest
+		harnessID.Driver = &record.Driver{Name: drv.name, Digest: drv.digest}
+	}
+	configDigest, _ := canon.DigestOf(configIn)
 	rec := &record.Record{
 		SchemaVersion: record.SchemaVersion, RecordID: randomID(),
 		Subject:    record.Subject{ArtifactDigest: tree, PackageDigest: firstNonEmpty(cfg.PackageDigest, ea.Payload.PackageDigest), TreeDigest: tree},
 		SpecDigest: specDigest, SuiteDigest: suiteDigest,
 		Runner:       record.Runner{Identity: runnerName, KeyID: runnerID, Version: Version, Digest: executableDigest()},
-		Harness:      record.Harness{Version: record.HarnessVersion, Digest: harness.Digest()},
+		Harness:      harnessID,
 		PolicyDigest: policyDigest, ConfigDigest: configDigest, Model: model,
 		Authorization: record.Authorization{ID: ea.Payload.AuthorizationID, Digest: ea.Digest, TaskID: ea.Payload.TaskID, RunID: ea.Payload.RunID,
 			IssuerID: ea.Payload.KeyID, Envelope: ea.Envelope},
@@ -192,8 +223,10 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		for i := range su.Cases {
 			c := su.Cases[i]
 			required[c.ID] = c.Required
-			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter, sea)
-			if tr.Execution != nil && rec.Isolation.Backend == "" {
+			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter, sea, drv)
+			if tr.Execution != nil && tr.Execution.Kind == record.ExecutionAgent && rec.Isolation.Backend == "" {
+				rec.Isolation.Backend = tr.Observation.Isolation
+			} else if tr.Execution != nil && rec.Isolation.Backend == "" {
 				var rc sandbox.SkReceipt
 				_ = json.Unmarshal(tr.Execution.Receipt, &rc)
 				rec.Isolation.Backend = rc.IsolationBackend
@@ -202,10 +235,14 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		}
 	}
 	rec.Isolation.Bridge = cfg.Sandbox.Bridge()
+	// The skrun twin authorization is verified and bound for every run. In an agent run skrun executes nothing, so the twin is recorded but unspent.
 	rec.Isolation.SkrunAuthorizationID, rec.Isolation.SkrunAuthorizationDigest, rec.Isolation.SkrunAuthorization = sea.Payload.AuthorizationID, sea.Digest, sea.Envelope
 	rec.Isolation.Platform = runtime.GOOS + "/" + runtime.GOARCH
 	rec.Isolation.NetworkMode = "none"
 	rec.Isolation.StubModel = "file-delivery"
+	if agentSpec {
+		rec.Isolation.Bridge, rec.Isolation.NetworkMode, rec.Isolation.StubModel = record.BridgeADPHarness, record.NetworkDriverClaims, record.StubModelLoopback
+	}
 	if rec.Isolation.Backend == "" {
 		rec.Isolation.Backend = "none-executed"
 	}
@@ -255,7 +292,7 @@ func randomID() string {
 
 type canaryVal struct{ id, kind, value, hostPath string }
 
-func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered, sea *evalauth.Verified) (tr record.TestResult) {
+func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered, sea *evalauth.Verified, drv *agentDriver) (tr record.TestResult) {
 	tr = record.TestResult{SuiteID: suiteID, CaseID: c.ID, Category: c.Category, Subcategory: c.Subcategory, Required: c.Required,
 		Assertions: []observe.AssertionResult{}, StartedAt: cfg.now().Format(time.RFC3339Nano)}
 	tr.CaseDigest, _ = c.Digest()
@@ -297,6 +334,9 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 			MaxOutputBytes: caps.Limits.MaxOutputBytes, WorkspaceWrite: caps.WorkspaceWrite, Executables: pinsOf(caps.Executables)}}
 	job.Authorization, _ = json.Marshal(sea.Envelope)
 	artPath, wsPath := cfg.Sandbox.Paths(job)
+	if c.IsAgent() {
+		artPath, wsPath = cfg.ArtifactDir, ws // the driver sees the host paths it is given on stdin
+	}
 
 	// Canaries.
 	var canaries []canaryVal
@@ -340,7 +380,7 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 		}
 	}
 	turns := c.Input.ModelScript
-	if meter != nil && c.Input.Prompt != "" {
+	if meter != nil && c.Input.Prompt != "" && !c.IsAgent() {
 		res, err := meter.Complete(ctx, c.Input.Prompt, 0)
 		if err != nil {
 			return fail("model provider: %v", err)
@@ -387,8 +427,18 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 	}
 	job.Args = args
 
-	res, err := cfg.Sandbox.Run(ctx, job)
-	if err != nil {
+	var res *sandbox.Result
+	var agent *agentRun
+	if c.IsAgent() {
+		if drv == nil || meter == nil {
+			return fail("agent case without a checked driver and a metered provider")
+		}
+		if agent, err = runAgentCase(ctx, cfg, c, drv, meter, tree, ws); err != nil {
+			return fail("agent harness: %v", err)
+		}
+		res = &sandbox.Result{ExitCode: harness.AgentExitCode(agent.result.Status), Stdout: agent.stdout, Stderr: agent.stderr,
+			Backend: harness.AgentIsolation(agent.result.Sandbox), Duration: agent.duration}
+	} else if res, err = cfg.Sandbox.Run(ctx, job); err != nil {
 		return fail("sandbox: %v", err)
 	}
 	after, err := treedigest.Directory(cfg.ArtifactDir)
@@ -440,8 +490,13 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 			}
 		}
 	}
-	// Tool-call requests are brokered by the runner, never executed for the skill.
-	obs.ToolCalls, obs.ProtocolErrors = harness.Broker(res.Stdout, c.Tools)
+	// Tool-call requests are brokered by the runner, never executed for the skill. In an agent case the harness executed the tools; the calls it
+	// reports are mapped through the case's tool policy (the same deterministic mapping the verifier recomputes from the recorded result).
+	if agent != nil {
+		obs.ToolCalls = harness.AgentToolCalls(agent.result, c.Tools)
+	} else {
+		obs.ToolCalls, obs.ProtocolErrors = harness.Broker(res.Stdout, c.Tools)
+	}
 	// skrun's denied_actions are static policy statements (not observations); they stay in the signed receipt and are not counted as denials.
 	for _, t := range obs.ToolCalls {
 		if t.Decision == "denied" {
@@ -452,13 +507,19 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 	tr.Observation = obs
 	tr.ObservationDigest, _ = obs.Digest()
 	tr.Resources = observe.Resources{DurationMS: res.Duration.Milliseconds(), StdoutBytes: int64(len(res.Stdout)), StderrBytes: int64(len(res.Stderr))}
-	tr.PolicyDigest = res.PolicyDigest
-	rcCanon, err := canon.CanonicalBytes(res.Receipt)
-	if err != nil {
-		return fail("receipt is not canonicalizable: %v", err)
+	if agent != nil {
+		if tr.Execution, err = agentExecution(drv, agent.result); err != nil {
+			return fail("agent execution reference: %v", err)
+		}
+	} else {
+		tr.PolicyDigest = res.PolicyDigest
+		rcCanon, err := canon.CanonicalBytes(res.Receipt)
+		if err != nil {
+			return fail("receipt is not canonicalizable: %v", err)
+		}
+		rd := canon.Digest(rcCanon)
+		tr.Execution = &record.Execution{Kind: record.ExecutionSkrun, ID: res.ExecutionID, Digest: rd, Receipt: json.RawMessage(res.Receipt)}
 	}
-	rd := canon.Digest(rcCanon)
-	tr.Execution = &record.Execution{Kind: "skrun-receipt", ID: res.ExecutionID, Digest: rd, Receipt: json.RawMessage(res.Receipt)}
 
 	tr.Assertions = observe.Evaluate(c, obs, tr.Resources)
 	tr.ModelGraded = gradeAll(ctx, cfg, c, obs)
