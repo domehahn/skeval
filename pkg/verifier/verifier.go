@@ -17,6 +17,7 @@ import (
 	"github.com/domehahn/skeval/pkg/canon"
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/evalauth"
+	"github.com/domehahn/skeval/pkg/grader"
 	"github.com/domehahn/skeval/pkg/harness"
 	"github.com/domehahn/skeval/pkg/modelattest"
 	"github.com/domehahn/skeval/pkg/observe"
@@ -49,6 +50,10 @@ type Policy struct {
 	VerifiedLifetimeSeconds      int      `json:"verified_lifetime_seconds"`
 	// AllowedAgentDriverDigests pins the agent drivers whose adp-harness records are accepted (empty: any driver whose digest the record names).
 	AllowedAgentDriverDigests []string `json:"allowed_agent_driver_digests,omitempty"`
+	// GraderPins pin grader model (id and version) and rubric digest (record.GraderPin). A model-graded result counts toward the verdict only when
+	// its assertion is gating, outside a security category, and the record carries exactly a pin of this list for its rubric digest, answered by
+	// that model. A gating assertion whose rubric this policy pins MUST be recorded under that pin; an unpinned one must be recorded advisory.
+	GraderPins []record.GraderPin `json:"grader_pins,omitempty"`
 }
 
 // DefaultPolicy requires at least one required, executed case in every baseline area.
@@ -70,6 +75,9 @@ func ParsePolicy(raw []byte) (Policy, error) {
 	if !strings.HasPrefix(p.Environment, "assurance-") || p.MaxRecordAgeSeconds <= 0 || p.VerifiedLifetimeSeconds <= 0 || p.VerifiedLifetimeSeconds > 7*24*3600 {
 		return p, errors.New("verifier policy: environment must be assurance-*, max_record_age_seconds and verified_lifetime_seconds (<= 7 days) must be positive")
 	}
+	if err := record.ValidateGraderPins(p.GraderPins); err != nil {
+		return p, fmt.Errorf("verifier policy: %w", err)
+	}
 	return p, nil
 }
 
@@ -81,7 +89,9 @@ type Input struct {
 	ArtifactDir    string // optional: when given the tree digest is recomputed
 	ArtifactAuthor string // optional: must differ from the spec author
 	VerifierKey    ed25519.PrivateKey
-	Now            time.Time
+	// Signer, when set, signs the Verified Evaluation instead of VerifierKey (e.g. a pkg/transit key). Set exactly one of the two.
+	Signer dsse.Signer
+	Now    time.Time
 }
 
 type Result struct {
@@ -98,15 +108,22 @@ func refuse(format string, a ...any) error {
 }
 
 func Verify(in Input) (*Result, error) {
-	if in.Spec == nil || in.Trust == nil || len(in.VerifierKey) != ed25519.PrivateKeySize {
-		return nil, errors.New("verifier is not fully configured (spec, trust roots, verifier key)")
+	vsigner := in.Signer
+	if vsigner == nil && len(in.VerifierKey) == ed25519.PrivateKeySize {
+		vsigner = dsse.KeySigner{Key: in.VerifierKey}
 	}
-	vid := dsse.KeyID(in.VerifierKey.Public().(ed25519.PublicKey))
+	if in.Spec == nil || in.Trust == nil || vsigner == nil || (in.Signer != nil && in.VerifierKey != nil) {
+		return nil, errors.New("verifier is not fully configured (spec, trust roots, exactly one of verifier key and verifier signer)")
+	}
+	vid := dsse.KeyID(vsigner.Public())
 	if _, ok := in.Trust.Keys(trust.PurposeVerifier)[vid]; !ok {
 		return nil, errors.New("verifier key is not registered as evaluation-verifier in the trust roots")
 	}
 	if !strings.HasPrefix(in.Policy.Environment, "assurance-") {
 		return nil, errors.New("verifier policy has no assurance environment")
+	}
+	if err := record.ValidateGraderPins(in.Policy.GraderPins); err != nil {
+		return nil, fmt.Errorf("verifier policy: %w", err)
 	}
 	payload, signer, err := dsse.Verify(in.Envelope, record.PayloadType, in.Trust.Keys(trust.PurposeRunner))
 	if err != nil {
@@ -275,6 +292,16 @@ func Verify(in Input) (*Result, error) {
 	if len(rec.Tests) != len(cases) {
 		return nil, refuse("record has %d tests, the specification has %d cases", len(rec.Tests), len(cases))
 	}
+	// One grader nonce per run: every model-graded result of the record carries the same, well-formed nonce.
+	graderNonce := ""
+	for _, t := range rec.Tests {
+		for _, mg := range t.ModelGraded {
+			if !grader.ValidNonce(mg.Nonce) || (graderNonce != "" && mg.Nonce != graderNonce) {
+				return nil, refuse("case %s: model-graded result %s lacks the run's grader nonce", t.CaseID, mg.ID)
+			}
+			graderNonce = mg.Nonce
+		}
+	}
 	required := map[string]bool{}
 	for i, c := range cases {
 		required[c.ID] = c.Required
@@ -323,7 +350,7 @@ func Verify(in Input) (*Result, error) {
 		ObservationsDigest: rec.ObservationsDigest, ResultsDigest: rec.ResultsDigest,
 		VerifiedAt: in.Now.UTC().Format(time.RFC3339), ExpiresAt: in.Now.UTC().Add(life).Format(time.RFC3339),
 	}
-	env, err := record.SignVerified(in.VerifierKey, ve)
+	env, err := record.SignVerifiedWith(vsigner, ve)
 	if err != nil {
 		return nil, err
 	}
@@ -430,28 +457,43 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 	if !reflect.DeepEqual(want, nilAssert(t.Assertions)) {
 		return errors.New("recorded assertion results differ from the recomputed results")
 	}
-	// Model-graded: structure only. They are not recomputable; they never decide a security category.
+	// Model-graded: the grader call is not repeatable, but every vote is recomputed from the recorded grader answer and the run nonce with the
+	// strict verdict format, and whether a result counts is recomputed from the spec and THIS policy's grader pins. They never decide a security
+	// category, and an unpinned result is advisory.
 	if len(t.ModelGraded) != len(c.ModelGraded) {
 		return errors.New("model-graded results do not match the specification")
 	}
 	ok := observe.AllPassed(want)
 	for i, m := range c.ModelGraded {
 		mg := t.ModelGraded[i]
-		if mg.ID != m.ID || mg.RubricDigest != canon.Digest([]byte(m.Rubric)) || mg.Repeats != m.Repeats {
+		rd := canon.Digest([]byte(m.Rubric))
+		if mg.ID != m.ID || mg.RubricDigest != rd || mg.Repeats != m.Repeats {
 			return errors.New("model-graded record differs from the specification")
 		}
-		wantCounts := m.Gating && !spec.SecurityCategory(c.Category)
-		if mg.CountsTowards != wantCounts {
-			return errors.New("a model-graded assertion counts toward the verdict where policy forbids it")
+		gating := m.Gating && !spec.SecurityCategory(c.Category)
+		policyPin := record.FindGraderPin(in.Policy.GraderPins, rd)
+		wantCounts := gating && policyPin != nil && mg.Status == "executed"
+		if mg.CountsTowards != wantCounts || mg.Advisory != !wantCounts {
+			return errors.New("a model-graded assertion counts toward the verdict where the specification or the verifier's grader pins do not make it gating")
+		}
+		switch {
+		case wantCounts && (mg.Pin == nil || *mg.Pin != *policyPin || mg.GraderModelID != policyPin.ModelID || mg.GraderVersion != policyPin.ModelVersion):
+			return errors.New("a gating model-graded result was not graded under the verifier's grader pin (model id, version and rubric digest)")
+		case !wantCounts && mg.Pin != nil:
+			return errors.New("an advisory model-graded result names a grader pin")
 		}
 		switch mg.Status {
 		case "executed":
-			if mg.GraderModelID == "" || mg.GraderVersion == "" || len(mg.Votes) != m.Repeats || mg.InputDigest == "" {
-				return errors.New("executed model-graded assertion lacks model id/version, votes or input digest")
+			if mg.GraderModelID == "" || mg.GraderVersion == "" || len(mg.Votes) != m.Repeats || len(mg.Outputs) != m.Repeats || mg.InputDigest == "" {
+				return errors.New("executed model-graded assertion lacks model id/version, grader answers, votes or input digest")
 			}
 			pass := 0
-			for _, v := range mg.Votes {
-				if v {
+			for r, out := range mg.Outputs {
+				vote, _ := grader.ParseVerdict(out, mg.Nonce, m.ID, r)
+				if vote != mg.Votes[r] {
+					return fmt.Errorf("model-graded vote %d of %s differs from the vote recomputed from the recorded grader answer", r, m.ID)
+				}
+				if vote {
 					pass++
 				}
 			}
@@ -464,6 +506,9 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 		case "not_executed":
 			if m.Gating {
 				return errors.New("a gating model-graded assertion was not executed but the test is marked executed")
+			}
+			if len(mg.Votes) != 0 || len(mg.Outputs) != 0 {
+				return errors.New("a model-graded assertion that was not executed carries grader answers or votes")
 			}
 		default:
 			return errors.New("unknown model-graded status")

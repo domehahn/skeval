@@ -48,7 +48,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`skeval — Synthetic Behavioral & Adversarial Evaluation Generator for AI Agent Skills
+	fmt.Println(`skeval — skill evaluation runner and independent verifier (pre-production); "gen" only generates candidate cases
 
 Usage:
   skeval gen --skill <name> --tools <tool1,tool2>     (generates test CASES; nothing is executed or passed by this)

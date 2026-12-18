@@ -72,3 +72,42 @@ func Verify(env Envelope, wantType string, trusted map[string]ed25519.PublicKey)
 	}
 	return payload, s.KeyID, nil
 }
+
+// Signer signs a DSSE PAE with an Ed25519 key it may keep elsewhere (pkg/transit keeps it in OpenBao/Vault Transit). SignMessage returns the
+// raw 64-byte Ed25519 signature of msg; an implementation MUST verify it under Public() before returning it.
+type Signer interface {
+	Public() ed25519.PublicKey
+	SignMessage(msg []byte) ([]byte, error)
+}
+
+// KeySigner is a Signer over an in-process private key (a key file).
+type KeySigner struct{ Key ed25519.PrivateKey }
+
+func (k KeySigner) Public() ed25519.PublicKey { return k.Key.Public().(ed25519.PublicKey) }
+func (k KeySigner) SignMessage(msg []byte) ([]byte, error) {
+	if len(k.Key) != ed25519.PrivateKeySize {
+		return nil, errors.New("malformed ed25519 private key")
+	}
+	return ed25519.Sign(k.Key, msg), nil
+}
+
+// SignWith signs payload with s. The signature is checked under s.Public() before the envelope is returned.
+func SignWith(s Signer, payloadType string, payload []byte) (Envelope, error) {
+	pub := s.Public()
+	if len(pub) != ed25519.PublicKeySize {
+		return Envelope{}, errors.New("signer has no ed25519 public key")
+	}
+	pae := PAE(payloadType, payload)
+	sig, err := s.SignMessage(pae)
+	if err != nil {
+		return Envelope{}, err
+	}
+	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, pae, sig) {
+		return Envelope{}, errors.New("the signer returned a signature that does not verify under its public key")
+	}
+	return Envelope{
+		PayloadType: payloadType,
+		Payload:     base64.StdEncoding.EncodeToString(payload),
+		Signatures:  []Signature{{KeyID: KeyID(pub), Sig: base64.StdEncoding.EncodeToString(sig)}},
+	}, nil
+}
