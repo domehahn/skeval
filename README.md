@@ -5,16 +5,33 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/domehahn/skeval.svg)](https://pkg.go.dev/github.com/domehahn/skeval)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/domehahn/skeval)](https://github.com/domehahn/skeval/blob/main/go.mod)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/domehahn/skeval/blob/main/LICENSE)
-[![Status](https://img.shields.io/badge/Status-Production--Ready-brightgreen.svg)](https://github.com/domehahn/skeval)
+[![Status](https://img.shields.io/badge/Status-pre--production-orange.svg)](#status-and-limits)
 
-`skeval` (**Synthetic Behavioral & Adversarial Evaluation Generator**) automatically generates test suites, boundary probes, and grading metrics for AI agent skills and tool contracts.
+`skeval` is the evaluation stage of the skill supply chain: it runs a versioned evaluation specification against an unpacked skill inside
+skrun's sandbox (or, for agent cases, through ADP's agent harness with a real model), signs an Evaluation Record, and verifies that record
+independently into a signed Verified Evaluation that skil and skgate consume. It also ships `skeval gen`, a generator of candidate test cases.
+Generated cases are never results: nothing in `gen` executes or passes anything.
 
-## Features
+## Status and limits
 
-- **Synthetic Test Generation**: Covers functional tool calls, parameter fuzzing, boundary refusals, and injection probes.
-- **Contract-Based Assertions**: Enforces `expected_action`, tool match criteria, and forbidden response terms.
-- **Quantitative Scoring**: Computes categorical and aggregate containment scores (0-100%).
-- **Ecosystem Compatibility**: Outputs `skillspec`-compatible eval structures.
+skeval is **not production-ready**. What is true today:
+
+- The runner, verifier, evaluation authorization and record formats are implemented and tested, but no evaluation of a real skill with a real
+  model has been run through the whole chain yet (inventory E06-R017, E07-R004).
+- A run without agent cases is labelled `skeval-scripted`. skgate counts such an evaluation only in an explicitly configured `dev` environment
+  (decision D7); staging and production need an `adp-harness` evaluation with a real, attested provider model.
+- Model-graded assertions are advisory unless the policy pins grader model and rubric digest; the grader answer must be a nonce-bound verdict
+  (`docs/EVALUATION_RECORD.md` §2.1).
+- Runner and verifier keys are key files (`skeval keygen`) or, optionally, OpenBao/Vault Transit keys (`--transit-addr`, `--transit-key`,
+  token from `SKEVAL_TRANSIT_TOKEN`; `pkg/transit`, same calls as skgate's and skrun's Transit signers). No Transit deployment has been tested
+  against a real OpenBao yet (only a loopback stub).
+- `pkg/treedigest` conforms to the normative tree digest (skillspec `docs/tree-digest.md`, the 86 shared vectors, `.tgz`/`.tar.gz`/`.zip`).
+
+## `skeval gen` (test-case generator, not an evaluation)
+
+- Generates candidate cases: functional tool calls, parameter validation, boundary refusals and injection probes.
+- `pkg/scorer` can score caller-supplied observations against such cases. Its score is not signed, not verified and not admission evidence.
+- The output is skeval's own `model.EvalSuite` JSON, not a skillspec format, and not an Evaluation Specification (`skeval.spec/v1`).
 
 ## Installation
 
@@ -25,7 +42,7 @@ go install github.com/domehahn/skeval/cmd/skeval@latest
 ## Quick Start
 
 ```bash
-# Generate a synthetic evaluation suite for a skill
+# Generate candidate test cases for a skill (nothing is executed)
 skeval gen --skill "git-reviewer" --tools "git_diff,git_commit"
 ```
 

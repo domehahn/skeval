@@ -44,7 +44,7 @@ unknown and duplicate members are refused:
 | `purpose` | constant `evaluation` |
 | `environment` | must equal the consumer's configured assurance environment; the value must start with `assurance-` (a production name is refused) |
 | `audience` | `skeval-runner`, or `skrun-evaluation` when presented to skrun |
-| `artifact_digest` | `sha256:<hex>`, the **tree digest** of the unpacked artifact (same algorithm as skrun `DigestDirectory` and skil `treedigest`); recomputed by runner and by skrun |
+| `artifact_digest` | `sha256:<hex>`, the **tree digest** of the unpacked artifact (skillspec `docs/tree-digest.md`, spec_version 1; skeval `pkg/treedigest` pins the shared vectors); recomputed by runner and by skrun |
 | `package_digest` | optional, the archive digest the tree maps to |
 | `spec_digest`, `suite_digest` | the exact specification the run may execute; a different spec is refused |
 | `runner_key_id` | `sha256:<hex pubkey>` of the runner this EA is issued to; another runner refuses it |

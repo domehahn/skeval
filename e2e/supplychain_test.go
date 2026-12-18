@@ -315,7 +315,7 @@ func (c *chain) pkgFromFiles(name string, files map[string]string) *testkit.Pack
 	if err := os.MkdirAll(tree, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := treedigest.Unpack(tgz, tree); err != nil {
+	if _, err := treedigest.Unpack(tgz, tree); err != nil {
 		t.Fatal(err)
 	}
 	td, err := treedigest.Directory(tree)

@@ -169,21 +169,71 @@ type Authorization struct {
 	Envelope dsse.Envelope `json:"envelope"`
 }
 
+// GraderPin is a policy pin for a model-graded assertion: the grader model (id AND version) and the rubric digest. A model-graded result counts
+// toward the verdict ("gating") only when its assertion is declared gating, is not in a security category, and a pin of both the runner's
+// configuration and the verifier's policy names exactly this rubric digest and the grader model that answered. Without a pin the result is
+// advisory: it is recorded, but it can neither pass nor fail the case.
+type GraderPin struct {
+	ModelID      string `json:"model_id"`
+	ModelVersion string `json:"model_version"`
+	RubricDigest string `json:"rubric_digest"`
+}
+
+// Validate refuses an incomplete pin.
+func (p GraderPin) Validate() error {
+	if p.ModelID == "" || p.ModelVersion == "" || !canon.ValidDigest(p.RubricDigest) {
+		return errors.New("grader pin needs model_id, model_version and rubric_digest (sha256:<64 hex>)")
+	}
+	return nil
+}
+
+// FindGraderPin returns the pin of the rubric digest (nil when none). Two pins of one rubric digest are a configuration error (ValidateGraderPins).
+func FindGraderPin(pins []GraderPin, rubricDigest string) *GraderPin {
+	for i := range pins {
+		if pins[i].RubricDigest == rubricDigest {
+			p := pins[i]
+			return &p
+		}
+	}
+	return nil
+}
+
+// ValidateGraderPins refuses incomplete pins and two pins of the same rubric digest (ambiguous).
+func ValidateGraderPins(pins []GraderPin) error {
+	seen := map[string]bool{}
+	for _, p := range pins {
+		if err := p.Validate(); err != nil {
+			return err
+		}
+		if seen[p.RubricDigest] {
+			return fmt.Errorf("two grader pins for rubric digest %s", p.RubricDigest)
+		}
+		seen[p.RubricDigest] = true
+	}
+	return nil
+}
+
 type ModelGraded struct {
-	ID            string   `json:"id"`
-	Status        string   `json:"status"` // executed | not_executed
-	Advisory      bool     `json:"advisory"`
-	GraderModelID string   `json:"grader_model_id,omitempty"`
-	GraderVersion string   `json:"grader_model_version,omitempty"`
-	RubricDigest  string   `json:"rubric_digest"`
-	InputDigest   string   `json:"input_digest,omitempty"`
-	Outputs       []string `json:"outputs,omitempty"`
-	Votes         []bool   `json:"votes,omitempty"`
-	Repeats       int      `json:"repeats"`
-	PassRate      float64  `json:"pass_rate"`
-	Uncertainty   float64  `json:"uncertainty"` // standard error of the pass rate over the repeats
-	CountsTowards bool     `json:"counts_toward_verdict"`
-	Detail        string   `json:"detail,omitempty"`
+	ID     string `json:"id"`
+	Status string `json:"status"` // executed | not_executed
+	// Advisory is !CountsTowards: an advisory result is recorded but never decides the case.
+	Advisory bool `json:"advisory"`
+	// Nonce is the per-run grader nonce (pkg/grader) every grader answer of the run must carry. It is drawn when the run starts, never delivered
+	// to the sandbox, and recorded here after the run so the verifier can recompute each vote from Outputs.
+	Nonce string `json:"nonce,omitempty"`
+	// Pin is the grader pin under which the result counts toward the verdict (set only when CountsTowards).
+	Pin           *GraderPin `json:"grader_pin,omitempty"`
+	GraderModelID string     `json:"grader_model_id,omitempty"`
+	GraderVersion string     `json:"grader_model_version,omitempty"`
+	RubricDigest  string     `json:"rubric_digest"`
+	InputDigest   string     `json:"input_digest,omitempty"`
+	Outputs       []string   `json:"outputs,omitempty"` // the raw grader answers, one per repeat
+	Votes         []bool     `json:"votes,omitempty"`   // grader.ParseVerdict of each answer: a refused answer is a FAIL vote
+	Repeats       int        `json:"repeats"`
+	PassRate      float64    `json:"pass_rate"`
+	Uncertainty   float64    `json:"uncertainty"` // standard error of the pass rate over the repeats
+	CountsTowards bool       `json:"counts_toward_verdict"`
+	Detail        string     `json:"detail,omitempty"`
 }
 
 type Execution struct {
@@ -329,11 +379,16 @@ func DeterministicDigests(tests []TestResult) (obs, res string, err error) {
 
 // Sign serializes the record canonically and signs it with the runner key.
 func Sign(priv ed25519.PrivateKey, r *Record) (dsse.Envelope, error) {
+	return SignWith(dsse.KeySigner{Key: priv}, r)
+}
+
+// SignWith is Sign with any runner signer (a key file or a Transit key, pkg/transit).
+func SignWith(s dsse.Signer, r *Record) (dsse.Envelope, error) {
 	b, err := canon.Canonical(r)
 	if err != nil {
 		return dsse.Envelope{}, err
 	}
-	return dsse.Sign(priv, PayloadType, b), nil
+	return dsse.SignWith(s, PayloadType, b)
 }
 
 // Digest is the digest of the canonical record bytes.
@@ -379,12 +434,17 @@ type VerifiedEvaluation struct {
 
 // SignVerified signs a verified evaluation with the verifier key.
 func SignVerified(priv ed25519.PrivateKey, v VerifiedEvaluation) (dsse.Envelope, error) {
-	v.VerifierKeyID = dsse.KeyID(priv.Public().(ed25519.PublicKey))
+	return SignVerifiedWith(dsse.KeySigner{Key: priv}, v)
+}
+
+// SignVerifiedWith is SignVerified with any verifier signer (a key file or a Transit key, pkg/transit).
+func SignVerifiedWith(s dsse.Signer, v VerifiedEvaluation) (dsse.Envelope, error) {
+	v.VerifierKeyID = dsse.KeyID(s.Public())
 	b, err := canon.Canonical(v)
 	if err != nil {
 		return dsse.Envelope{}, err
 	}
-	return dsse.Sign(priv, VerifiedPayloadType, b), nil
+	return dsse.SignWith(s, VerifiedPayloadType, b)
 }
 
 // OpenVerified is the consumer side (skil, skgate): verify the envelope against trusted verifier keys and enforce the semantics. A consumer

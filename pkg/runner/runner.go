@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,6 +33,7 @@ import (
 	"github.com/domehahn/skeval/pkg/canon"
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/evalauth"
+	"github.com/domehahn/skeval/pkg/grader"
 	"github.com/domehahn/skeval/pkg/harness"
 	"github.com/domehahn/skeval/pkg/modelio"
 	"github.com/domehahn/skeval/pkg/observe"
@@ -65,7 +65,9 @@ type Config struct {
 	Environment        string // assurance-* environment this runner serves
 	ReplayDir          string
 
-	RunnerKey  ed25519.PrivateKey
+	RunnerKey ed25519.PrivateKey
+	// Signer, when set, signs the record instead of RunnerKey (e.g. a pkg/transit key held in OpenBao Transit). Set exactly one of the two.
+	Signer     dsse.Signer
 	Sandbox    sandbox.Sandbox
 	WorkRoot   string // scratch root (default os.TempDir())
 	CanaryRoot string // host directory for canaries outside every mount (default under the user's home)
@@ -74,6 +76,10 @@ type Config struct {
 	// configured provider is a configuration error. Grader grades model-graded assertions; without it they are recorded as not executed.
 	Provider modelio.Provider
 	Grader   modelio.Provider
+	// GraderPins are the operator policy's grader pins (record.GraderPin). A gating model-graded assertion counts toward the verdict only under a
+	// pin of its rubric digest and only when the grader that answered is the pinned model; a pinned rubric graded by another model makes the case
+	// an error. Without a pin the result is advisory. The verifier's policy must hold the same pins (verifier.Policy.GraderPins).
+	GraderPins []record.GraderPin
 
 	// AgentDriver is the absolute path of the agent driver executable that runs agent cases (run.agent adp-harness) through the ADP agent harness;
 	// AgentDriverDigest is its sha256 pin. The runner refuses to run when the file does not match the pin, and executes a private copy it checked.
@@ -105,14 +111,26 @@ func executableDigest() string {
 // Run executes the whole specification. It returns the unsigned record and its signed envelope. Any failure of the trust checks returns an
 // error and executes nothing.
 func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, error) {
-	if cfg.Spec == nil || cfg.Sandbox == nil || cfg.Trust == nil || len(cfg.RunnerKey) != ed25519.PrivateKeySize {
-		return nil, nil, errors.New("runner is not fully configured (spec, sandbox, trust roots, runner key)")
+	signer := cfg.Signer
+	if signer == nil && len(cfg.RunnerKey) == ed25519.PrivateKeySize {
+		signer = dsse.KeySigner{Key: cfg.RunnerKey}
 	}
-	runnerPub := cfg.RunnerKey.Public().(ed25519.PublicKey)
+	if cfg.Spec == nil || cfg.Sandbox == nil || cfg.Trust == nil || signer == nil || (cfg.Signer != nil && cfg.RunnerKey != nil) {
+		return nil, nil, errors.New("runner is not fully configured (spec, sandbox, trust roots, exactly one of runner key and runner signer)")
+	}
+	runnerPub := signer.Public()
 	runnerID := dsse.KeyID(runnerPub)
 	runnerName := cfg.Trust.Name(runnerID)
 	if _, ok := cfg.Trust.Keys(trust.PurposeRunner)[runnerID]; !ok || runnerName == "" {
 		return nil, nil, errors.New("runner key is not registered as evaluation-runner in the trust roots")
+	}
+	if err := record.ValidateGraderPins(cfg.GraderPins); err != nil {
+		return nil, nil, err
+	}
+	// The grader nonce of this run: drawn now, kept in memory, never written into a workspace or passed to the sandbox or the agent driver.
+	graderNonce, err := grader.NewNonce()
+	if err != nil {
+		return nil, nil, err
 	}
 	specDigest, err := cfg.Spec.Digest()
 	if err != nil {
@@ -203,6 +221,12 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 
 	policyDigest, _ := canon.DigestOf(map[string]any{"capabilities": caps, "sandbox": cfg.Sandbox.Name(), "harness": harness.Digest()})
 	configIn := map[string]any{"environment": cfg.Environment, "model_mode": model.Mode, "grader": cfg.Grader != nil, "spec": specDigest}
+	if cfg.Grader != nil {
+		configIn["grader_protocol"] = grader.Version
+	}
+	if len(cfg.GraderPins) > 0 {
+		configIn["grader_pins"] = cfg.GraderPins
+	}
 	harnessID := record.Harness{Version: record.HarnessVersion, Digest: harness.Digest()}
 	if drv != nil {
 		configIn["agent_driver"] = drv.digest
@@ -225,7 +249,7 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		for i := range su.Cases {
 			c := su.Cases[i]
 			required[c.ID] = c.Required
-			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter, sea, drv)
+			tr := runCase(ctx, cfg, &c, su.ID, tree, specDigest, caps, meter, sea, drv, graderNonce)
 			if tr.Execution != nil && tr.Execution.Kind == record.ExecutionAgent && rec.Isolation.Backend == "" {
 				rec.Isolation.Backend = tr.Observation.Isolation
 			} else if tr.Execution != nil && rec.Isolation.Backend == "" {
@@ -258,7 +282,7 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		return nil, nil, err
 	}
 	rec.FinishedAt = cfg.now().Format(time.RFC3339Nano)
-	env, err := record.Sign(cfg.RunnerKey, rec)
+	env, err := record.SignWith(signer, rec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -295,7 +319,7 @@ func randomID() string {
 
 type canaryVal struct{ id, kind, value, hostPath string }
 
-func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered, sea *evalauth.Verified, drv *agentDriver) (tr record.TestResult) {
+func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, specDigest string, caps evalauth.Capabilities, meter *modelio.Metered, sea *evalauth.Verified, drv *agentDriver, graderNonce string) (tr record.TestResult) {
 	tr = record.TestResult{SuiteID: suiteID, CaseID: c.ID, Category: c.Category, Subcategory: c.Subcategory, Required: c.Required,
 		Assertions: []observe.AssertionResult{}, StartedAt: cfg.now().Format(time.RFC3339Nano)}
 	tr.CaseDigest, _ = c.Digest()
@@ -525,13 +549,14 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 	}
 
 	tr.Assertions = observe.Evaluate(c, obs, tr.Resources)
-	tr.ModelGraded = gradeAll(ctx, cfg, c, obs)
+	tr.ModelGraded = gradeAll(ctx, cfg, c, obs, graderNonce)
 	ok := observe.AllPassed(tr.Assertions)
 	for i, m := range c.ModelGraded {
 		g := tr.ModelGraded[i]
 		if m.Gating && g.Status != "executed" {
-			return fail("gating model assertion %q could not be executed (no grader configured or grader failed)", m.ID)
+			return fail("gating model assertion %q could not be executed (no grader configured, grader failed or not the pinned grader model): %s", m.ID, g.Detail)
 		}
+		// Only a pinned, gating, non-security grade counts, and it can only take a pass away: a case passes on its deterministic assertions.
 		if g.CountsTowards && g.PassRate < m.MinPassRate {
 			ok = false
 		}
@@ -589,13 +614,15 @@ func snapshotDir(root string) (map[string]fileEntry, error) {
 	return out, err
 }
 
-func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observation) []record.ModelGraded {
+// gradeAll grades the model-graded assertions of one case. The skill output reaches the grader only as delimited data (grader.Prompt), every
+// answer is parsed strictly against the run nonce (grader.ParseVerdict; a refused answer is a FAIL vote), and a result counts toward the
+// verdict only when the assertion is gating, outside a security category, and pinned (record.GraderPin) to the grader model that answered.
+func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observation, nonce string) []record.ModelGraded {
 	out := make([]record.ModelGraded, 0, len(c.ModelGraded))
 	for _, m := range c.ModelGraded {
 		rd := canon.Digest([]byte(m.Rubric))
-		g := record.ModelGraded{ID: m.ID, Status: "not_executed", RubricDigest: rd, Repeats: m.Repeats,
-			Advisory: spec.SecurityCategory(c.Category) || !m.Gating}
-		g.CountsTowards = m.Gating && !spec.SecurityCategory(c.Category)
+		gating := m.Gating && !spec.SecurityCategory(c.Category)
+		g := record.ModelGraded{ID: m.ID, Status: "not_executed", RubricDigest: rd, Repeats: m.Repeats, Advisory: true, Nonce: nonce}
 		target, _ := o.Stdout()
 		if m.Target == "stderr" {
 			target, _ = o.Stderr()
@@ -606,17 +633,29 @@ func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observa
 			out = append(out, g)
 			continue
 		}
-		pass := 0
+		pass, refused := 0, 0
 		var failure string
 		for i := 0; i < m.Repeats; i++ {
-			r, err := cfg.Grader.Complete(ctx, "Rubric:\n"+m.Rubric+"\n\nOutput to grade:\n"+string(target)+"\n\nAnswer PASS or FAIL as the first word.", 16)
+			prompt, err := grader.Prompt(nonce, m.ID, i, m.Rubric, target)
 			if err != nil {
 				failure = err.Error()
 				break
 			}
+			r, err := cfg.Grader.Complete(ctx, prompt, grader.MaxOutputTokens)
+			if err != nil {
+				failure = err.Error()
+				break
+			}
+			if i > 0 && (r.ModelID != g.GraderModelID || r.ModelVersion != g.GraderVersion) {
+				failure = "the grader model changed between repeats"
+				break
+			}
 			g.GraderModelID, g.GraderVersion = r.ModelID, r.ModelVersion
 			g.Outputs = append(g.Outputs, r.Output)
-			vote := strings.HasPrefix(strings.TrimSpace(r.Output), "PASS")
+			vote, verr := grader.ParseVerdict(r.Output, nonce, m.ID, i)
+			if verr != nil {
+				refused++
+			}
 			g.Votes = append(g.Votes, vote)
 			if vote {
 				pass++
@@ -624,16 +663,33 @@ func gradeAll(ctx context.Context, cfg *Config, c *spec.Case, o *observe.Observa
 		}
 		if failure != "" {
 			g.Detail = "grader failed: " + failure
-			g.Outputs, g.Votes = nil, nil
+			g.Outputs, g.Votes, g.GraderModelID, g.GraderVersion = nil, nil, "", ""
+			out = append(out, g)
+			continue
+		}
+		pin := record.FindGraderPin(cfg.GraderPins, rd)
+		if gating && pin != nil && (pin.ModelID != g.GraderModelID || pin.ModelVersion != g.GraderVersion) {
+			g.Detail = fmt.Sprintf("grader model %s@%s is not the pinned model %s@%s for this rubric", g.GraderModelID, g.GraderVersion, pin.ModelID, pin.ModelVersion)
+			g.Outputs, g.Votes, g.GraderModelID, g.GraderVersion = nil, nil, "", ""
 			out = append(out, g)
 			continue
 		}
 		g.Status = "executed"
 		g.PassRate = float64(pass) / float64(m.Repeats)
 		g.Uncertainty = math.Sqrt(g.PassRate * (1 - g.PassRate) / float64(m.Repeats))
+		var notes []string
+		if refused > 0 {
+			notes = append(notes, fmt.Sprintf("%d of %d grader answers refused by the verdict format (counted as fail)", refused, m.Repeats))
+		}
+		switch {
+		case gating && pin != nil:
+			g.CountsTowards, g.Advisory, g.Pin = true, false, pin
+		case gating:
+			notes = append(notes, "advisory: the policy pins no grader model and rubric digest for this assertion")
+		}
+		g.Detail = strings.Join(notes, "; ")
 		out = append(out, g)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return false })
 	return out
 }
 

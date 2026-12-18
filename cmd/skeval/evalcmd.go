@@ -14,11 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/domehahn/skeval/pkg/canon"
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/modelio"
+	"github.com/domehahn/skeval/pkg/record"
 	"github.com/domehahn/skeval/pkg/runner"
 	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/spec"
+	"github.com/domehahn/skeval/pkg/transit"
 	"github.com/domehahn/skeval/pkg/treedigest"
 	"github.com/domehahn/skeval/pkg/trust"
 	"github.com/domehahn/skeval/pkg/verifier"
@@ -116,10 +119,14 @@ func handleRun(args []string) error {
 	agentDriverDigest := fs.String("agent-driver-digest", "", "sha256 pin of the agent driver (sha256:<64 hex>); the run is refused when the file differs")
 	providerURL := fs.String("provider-url", "", "model provider endpoint (https); used only when the authorization grants model=provider")
 	providerTokenEnv := fs.String("provider-token-env", "", "name of the environment variable that holds the provider token (the token is never a flag)")
+	tf := addTransitFlags(fs, "evaluation-runner")
+	graderURL := fs.String("grader-url", "", "grader model endpoint (https) for model_graded assertions; without it they are recorded not_executed")
+	graderTokenEnv := fs.String("grader-token-env", "", "name of the environment variable that holds the grader token (the token is never a flag)")
+	graderPins := fs.String("grader-pins", "", "json file: [{\"model_id\",\"model_version\",\"rubric_digest\"}] grader pins; without a pin a model grade is advisory only")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	for name, v := range map[string]string{"spec": *specPath, "artifact-dir": *art, "authorization": *authPath, "skrun-authorization": *skrunAuthPath, "trust": *trustPath, "runner-key": *keyPath,
+	for name, v := range map[string]string{"spec": *specPath, "artifact-dir": *art, "authorization": *authPath, "skrun-authorization": *skrunAuthPath, "trust": *trustPath,
 		"environment": *env, "replay-dir": *replay, "skrun-replay-dir": *skrunReplay, "authorizer-key-file": *authorizerKey, "receipt-key": *receiptKey} {
 		if v == "" {
 			return fmt.Errorf("--%s is required", name)
@@ -133,7 +140,7 @@ func handleRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	rk, err := readKey(*keyPath)
+	rs, err := tf.signer(*keyPath, "runner-key")
 	if err != nil {
 		return err
 	}
@@ -169,15 +176,39 @@ func handleRun(args []string) error {
 		}
 		provider = h
 	}
+	var grader modelio.Provider
+	if *graderURL != "" {
+		h := &modelio.HTTP{URL: *graderURL}
+		if *graderTokenEnv != "" {
+			h.Token = os.Getenv(*graderTokenEnv)
+			if h.Token == "" {
+				return fmt.Errorf("environment variable %s (--grader-token-env) is empty", *graderTokenEnv)
+			}
+		}
+		grader = h
+	}
+	var pins []record.GraderPin
+	if *graderPins != "" {
+		raw, err := os.ReadFile(*graderPins)
+		if err != nil {
+			return err
+		}
+		if err := canon.StrictDecode(raw, &pins); err != nil {
+			return fmt.Errorf("--grader-pins: %w", err)
+		}
+		if err := record.ValidateGraderPins(pins); err != nil {
+			return fmt.Errorf("--grader-pins: %w", err)
+		}
+	}
 	ctrl, err := os.MkdirTemp("", "skeval-control-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(ctrl)
 	cfg := &runner.Config{StandIn: *standIn, Spec: s, ArtifactDir: *art, PackageDigest: pd, PackageArchive: *pkg, Authorization: auth, SkrunAuthorization: sauth, Trust: roots, Environment: *env,
-		ReplayDir: *replay, RunnerKey: rk, Provider: provider, AgentDriver: *agentDriver, AgentDriverDigest: *agentDriverDigest,
+		ReplayDir: *replay, Signer: rs, Provider: provider, Grader: grader, GraderPins: pins, AgentDriver: *agentDriver, AgentDriverDigest: *agentDriverDigest,
 		Sandbox: &sandbox.Skrun{Bin: *skrunBin, Environment: *env, ReceiptKey: rck, ControlDir: ctrl, ReplayDir: *skrunReplay, AuthorizerKeyFile: *authorizerKey,
-			RunnerKeyID: dsse.KeyID(rk.Public().(ed25519.PublicKey))}}
+			RunnerKeyID: dsse.KeyID(rs.Public())}}
 	rec, signed, err := runner.Run(context.Background(), cfg)
 	if err != nil {
 		return err
@@ -191,6 +222,36 @@ func handleRun(args []string) error {
 	return nil
 }
 
+// transitFlags registers the Transit key-custody flags of one signing role (runner or verifier). The token is read from an environment variable.
+type transitFlags struct{ addr, mount, key, tokenEnv *string }
+
+func addTransitFlags(fs *flag.FlagSet, role string) transitFlags {
+	return transitFlags{
+		addr:     fs.String("transit-addr", "", "OpenBao/Vault address whose Transit key signs as the "+role+" (instead of a key file)"),
+		mount:    fs.String("transit-mount", "transit", "Transit mount path"),
+		key:      fs.String("transit-key", "", "Transit key name (ed25519) of the "+role),
+		tokenEnv: fs.String("transit-token-env", "SKEVAL_TRANSIT_TOKEN", "name of the environment variable that holds the Transit token (never a flag)"),
+	}
+}
+
+// signer returns the role's signer: a Transit key when --transit-key is set (then the key file flag must be empty), else the key file.
+func (f transitFlags) signer(keyFile, keyFlag string) (dsse.Signer, error) {
+	if *f.key == "" && *f.addr == "" {
+		if keyFile == "" {
+			return nil, fmt.Errorf("--%s or --transit-addr/--transit-key is required", keyFlag)
+		}
+		k, err := readKey(keyFile)
+		if err != nil {
+			return nil, err
+		}
+		return dsse.KeySigner{Key: k}, nil
+	}
+	if keyFile != "" {
+		return nil, fmt.Errorf("--%s and --transit-key are exclusive", keyFlag)
+	}
+	return transit.New(transit.Config{Addr: *f.addr, Mount: *f.mount, Key: *f.key, Token: os.Getenv(*f.tokenEnv)})
+}
+
 func handleVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	recPath := fs.String("record", "", "signed evaluation record")
@@ -201,10 +262,11 @@ func handleVerify(args []string) error {
 	art := fs.String("artifact-dir", "", "artifact tree to re-hash (recommended)")
 	author := fs.String("artifact-author", "", "artifact author identity (must differ from the spec author)")
 	out := fs.String("out", "verified-evaluation.dsse.json", "signed verified evaluation output")
+	tf := addTransitFlags(fs, "evaluation-verifier")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	for name, v := range map[string]string{"record": *recPath, "spec": *specPath, "trust": *trustPath, "policy": *polPath, "verifier-key": *keyPath} {
+	for name, v := range map[string]string{"record": *recPath, "spec": *specPath, "trust": *trustPath, "policy": *polPath} {
 		if v == "" {
 			return fmt.Errorf("--%s is required", name)
 		}
@@ -225,7 +287,7 @@ func handleVerify(args []string) error {
 	if err != nil {
 		return err
 	}
-	vk, err := readKey(*keyPath)
+	vs, err := tf.signer(*keyPath, "verifier-key")
 	if err != nil {
 		return err
 	}
@@ -233,7 +295,7 @@ func handleVerify(args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := verifier.Verify(verifier.Input{Envelope: env, Spec: s, Trust: roots, Policy: pol, ArtifactDir: *art, ArtifactAuthor: *author, VerifierKey: vk, Now: time.Now()})
+	res, err := verifier.Verify(verifier.Input{Envelope: env, Spec: s, Trust: roots, Policy: pol, ArtifactDir: *art, ArtifactAuthor: *author, Signer: vs, Now: time.Now()})
 	if err != nil {
 		return err
 	}
