@@ -38,6 +38,10 @@
         "mode": {"enum": ["scripted", "provider"]}, "deterministic": {"type": "boolean"}, "provider": {"type": "string"},
         "model_id": {"type": "string"}, "model_version": {"type": "string"}, "requests": {"type": "integer"},
         "input_tokens": {"type": "integer"}, "output_tokens": {"type": "integer"}, "budget_digest": {"type": "string"},
+        "unanswered": {
+          "type": "object", "additionalProperties": false, "required": ["requests", "input_tokens", "output_tokens"],
+          "properties": {"requests": {"type": "integer", "minimum": 1}, "input_tokens": {"type": "integer", "minimum": 0}, "output_tokens": {"type": "integer", "minimum": 0}}
+        },
         "binding": {
           "type": "object", "additionalProperties": false,
           "required": ["kind", "provider", "host", "project", "model_ref", "model", "registry_digest", "calls"],

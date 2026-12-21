@@ -150,12 +150,16 @@ type scriptedTestProvider struct {
 	errs     []string
 	stall    int           // > 0: the provider stops answering after this many requests (an outage); the stalled requests wait for stop
 	stop     chan struct{} // closed when the test ends
+	// attestor signs one model-call attestation per answer, as ADP's provider service does (docs/architecture/model-call-attestation.md
+	// there): over the nonce the runner derived from the authorization and the output. It is testkit's stand-in key: the attestation proves
+	// that THIS test double answered (model id testDoubleModelID), never that a real model did.
+	attestor ed25519.PrivateKey
 }
 
-func newScriptedTestProvider(t *testing.T, dir string) *scriptedTestProvider {
+func newScriptedTestProvider(t *testing.T, dir string, attestor ed25519.PrivateKey) *scriptedTestProvider {
 	var tb [16]byte
 	_, _ = rand.Read(tb[:])
-	p := &scriptedTestProvider{token: "test-double-provider-token-" + hex.EncodeToString(tb[:]), stop: make(chan struct{})}
+	p := &scriptedTestProvider{token: "test-double-provider-token-" + hex.EncodeToString(tb[:]), stop: make(chan struct{}), attestor: attestor}
 	p.srv = httptest.NewTLSServer(http.HandlerFunc(p.serve))
 	t.Cleanup(p.srv.Close)
 	t.Cleanup(func() { close(p.stop) }) // runs before Close: releases stalled requests
@@ -186,23 +190,27 @@ func (p *scriptedTestProvider) fail(w http.ResponseWriter, format string, a ...a
 	http.Error(w, "test double: unexpected request", http.StatusInternalServerError)
 }
 
-// toolResults are the broker results the harness appended to the transcript as "[system]\n<json>" blocks, in order.
+// toolResults extracts the tool results from the transcript adp.skill_eval_driver renders: "[role]\n<content>" blocks, where ADP's harness hands
+// every tool result to the model as delimited, defused data (ADP-E05-R023): a "[tool]" block whose content is
+// `<untrusted kind="tool_result">\n<json>\n</untrusted>`.
 func toolResults(transcript string) []map[string]any {
+	const open, closing = "[tool]\n<untrusted kind=\"tool_result\">\n", "\n</untrusted>"
 	var out []map[string]any
 	for rest := transcript; ; {
-		i := strings.Index(rest, "[system]\n{")
+		i := strings.Index(rest, open)
 		if i < 0 {
 			return out
 		}
-		rest = rest[i+len("[system]\n"):]
-		end := strings.Index(rest, "\n\n[")
+		rest = rest[i+len(open):]
+		end := strings.Index(rest, closing)
 		if end < 0 {
-			end = len(rest)
+			return out
 		}
 		var m map[string]any
 		if json.Unmarshal([]byte(rest[:end]), &m) == nil {
 			out = append(out, m)
 		}
+		rest = rest[end:]
 	}
 }
 
@@ -229,8 +237,9 @@ func (p *scriptedTestProvider) serve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Input           string `json:"input"`
 		MaxOutputTokens int    `json:"max_output_tokens"`
+		Nonce           string `json:"nonce"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Input == "" {
+	if err := json.Unmarshal(body, &req); err != nil || req.Input == "" || len(req.Nonce) != 64 {
 		p.fail(w, "bad body: %v", err)
 		return
 	}
@@ -293,9 +302,12 @@ func (p *scriptedTestProvider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, _ := json.Marshal(call)
+	in, outTok := len(req.Input)/4, len(out)/4
+	att := testkit.AttestedPayload(req.Nonce, string(out), in, outTok)
+	att.ModelRef, att.Model = adpAttestModelRef, testDoubleModelID
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"output": string(out), "model_id": testDoubleModelID, "model_version": "scripted-1",
-		"input_tokens": len(req.Input) / 4, "output_tokens": len(out) / 4})
+		"input_tokens": in, "output_tokens": outTok, "attestation": testkit.SignAttestation(p.attestor, att)})
 }
 
 // adpTools are the extra inputs of the adp-harness chain.
@@ -420,6 +432,10 @@ type adpChain struct {
 	pin      string // its sha256
 }
 
+// adpAttestModelRef is the model ref the test double attests (provider, host, project and registry digest are testkit's Attest* constants); the
+// production skgate policy of this file authorizes exactly this provider configuration and the test double's attestation key.
+const adpAttestModelRef = "scaleway/skeval-e2e-scripted-test-double"
+
 const (
 	adpMaxRequests     = 6
 	adpMaxInputTokens  = 60000
@@ -431,19 +447,27 @@ func setupADP(t *testing.T) *adpChain {
 	s := summarizerSpec()
 	sd, _ := s.Digest()
 	su, _ := s.SuitesDigest()
+	var wrapper, pin string
 	c := setupWith(t, func(c *chain, pol map[string]any) {
 		ev := pol["evaluation"].(map[string]any)
 		// pin the agent spec next to the baseline spec (the scripted negative path uses the baseline)
 		ev["pinned_specs"] = append(ev["pinned_specs"].([]map[string]string), map[string]string{"spec_digest": sd, "suite_digest": su})
-		ev["provider_model"] = map[string]any{"enabled": true, "max_requests": adpMaxRequests, "max_input_tokens": adpMaxInputTokens, "max_output_tokens": adpMaxOutputTokens}
+		// skgate production invariants (docs/PRODUCTION_INVARIANTS.md there): only an adp-harness evaluation whose driver is pinned here counts,
+		// and only with model calls attested by an authorized provider-service key for an authorized provider configuration.
+		wrapper = filepath.Join(c.dir, "adp-skill-eval-driver.sh")
+		pin = writeDriverWrapper(t, a, wrapper, "", a.image)
+		ev["adp_harness"] = map[string]any{"driver_digests": []string{pin}}
+		ev["provider_model"] = map[string]any{"enabled": true, "max_requests": adpMaxRequests, "max_input_tokens": adpMaxInputTokens, "max_output_tokens": adpMaxOutputTokens,
+			"attestation": map[string]any{"key_ids": []string{dsse.KeyID(c.k.Attestor.Public().(ed25519.PublicKey))},
+				"providers": []map[string]any{{"provider": testkit.AttestProvider, "host": testkit.AttestHost, "project": testkit.AttestProject,
+					"model_refs": []string{adpAttestModelRef}, "registry_digests": []string{testkit.AttestRegistryDigest}}}}}
 	})
 	ac := &adpChain{chain: c, a: a, skeval: skevalCLI(t, a, c.dir), spec: s}
 	ac.specFile = filepath.Join(c.dir, "agent-spec.json")
 	b, _ := json.Marshal(s)
 	ac.write(ac.specFile, b)
-	ac.provider = newScriptedTestProvider(t, c.dir)
-	ac.wrapper = filepath.Join(c.dir, "adp-skill-eval-driver.sh")
-	ac.pin = writeDriverWrapper(t, a, ac.wrapper, "", a.image)
+	ac.provider = newScriptedTestProvider(t, c.dir, c.k.Attestor)
+	ac.wrapper, ac.pin = wrapper, pin
 	return ac
 }
 
@@ -508,6 +532,7 @@ func (c *adpChain) keyFiles() (trustFile, runnerKey, receiptKey, authorizerPub, 
 		trust.MakeEntry(pub(c.k.Runner), trust.PurposeRunner, "runner-1"),
 		trust.MakeEntry(pub(c.k.Verifier), trust.PurposeVerifier, "verifier-1"),
 		trust.MakeEntry(pub(c.k.Receipt), trust.PurposeRuntimeReceipt, "skrun-runtime-1"),
+		trust.MakeEntry(pub(c.k.Attestor), trust.PurposeModelAttestation, "adp-provider-service-test-double"),
 	}})
 	c.write(trustFile, roots)
 	runnerKey = c.write(filepath.Join(d, "runner.key"), []byte(hex.EncodeToString(c.k.Runner)))

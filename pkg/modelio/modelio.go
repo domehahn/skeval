@@ -59,6 +59,9 @@ type Budget struct {
 	MaxRequests, MaxInputTokens, MaxOutputTokens int
 	mu                                           sync.Mutex
 	requests, in, out                            int
+	// unanswered counts the reserved calls the provider never answered (an error, an outage, a refused attestation) and their reserved usage;
+	// they stay charged to the budget, but no attestation can exist for them (record.Model.Unanswered).
+	unanswered, unIn, unOut int
 }
 
 // reserve reserves one call and returns its sequence number (0-based over the budget's whole life) and the reserved input estimate.
@@ -82,6 +85,22 @@ func (b *Budget) settle(reservedIn, reservedOut, in, out int) {
 	defer b.mu.Unlock()
 	b.in += in - reservedIn
 	b.out += out - reservedOut
+}
+
+// unanswer records that a reserved call got no answer the run accepted; its reservation stays charged.
+func (b *Budget) unanswer(reservedIn, reservedOut int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.unanswered++
+	b.unIn += reservedIn
+	b.unOut += reservedOut
+}
+
+// Unanswered returns the calls (and their reserved usage) that got no accepted answer.
+func (b *Budget) Unanswered() (requests, in, out int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.unanswered, b.unIn, b.unOut
 }
 
 func (b *Budget) Used() (requests, in, out int) {
@@ -134,10 +153,12 @@ func (m *Metered) Complete(ctx context.Context, prompt string, maxOut int) (Resu
 	}
 	r, err := m.P.Complete(ctx, prompt, maxOut)
 	if err != nil {
+		m.B.unanswer(est, maxOut)
 		return r, err
 	}
 	if m.AuthorizationDigest != "" {
 		if err := m.bind(seq, nonce, &r); err != nil {
+			m.B.unanswer(est, maxOut)
 			return Result{}, err
 		}
 		if r.Attestation != nil {

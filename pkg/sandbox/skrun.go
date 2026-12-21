@@ -18,6 +18,11 @@ import (
 	"time"
 )
 
+// BeaconBytes is the length of the start beacon line ("skeval-start-" + 24 hex + "\n") the wrapper prints before the command. skrun enforces one
+// max_output_bytes per stream, so the case limit is raised by BeaconBytes for skrun to fit the beacon into stdout; stderr, which carries no
+// beacon, can therefore reach the case limit plus BeaconBytes under skrun's enforcement (the verifier allows exactly that, nothing more).
+const BeaconBytes = len("skeval-start-") + 24 + 1
+
 // BridgeNative is the only way skeval drives skrun: `skrun exec --evaluation` (docs/EVALUATION_AUTHORIZATION.md section 7). There is no other bridge:
 // skeval never starts anything through `skrun exec --production`, never asks a gate for an ALLOW-shaped authorization and holds no minting key.
 const BridgeNative = "skrun-evaluation-mode"
@@ -236,7 +241,7 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 	var nb [12]byte
 	_, _ = rand.Read(nb[:])
 	nonce := "skeval-start-" + hex.EncodeToString(nb[:])
-	beacon := int64(len(nonce) + 1)
+	beacon := int64(BeaconBytes)
 	script := ""
 	if j.MaxMemoryMB > 0 {
 		script += fmt.Sprintf("ulimit -v %d || exit 97; ", j.MaxMemoryMB*1024)

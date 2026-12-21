@@ -146,9 +146,28 @@ type AuthOpts struct {
 	Key    ed25519.PrivateKey // default: the authorizer key
 }
 
+// ShellPin is the executable pin of this host's `sh` as skrun checks it: the base name and sha256 of the file the command resolves to (symlinks
+// evaluated, e.g. "dash" on Debian/Ubuntu or "busybox" on Alpine). skrun's `exec --evaluation` refuses a command whose resolved file is not
+// pinned by the authorization, so a placeholder pin ("sh" with a zero digest) makes every real sandbox case fail with "not pinned".
+func ShellPin() evalauth.ExecutablePin {
+	sh, err := exec.LookPath("sh")
+	if err == nil {
+		sh, err = filepath.EvalSymlinks(sh)
+	}
+	var b []byte
+	if err == nil {
+		b, err = os.ReadFile(sh)
+	}
+	if err != nil {
+		panic("testkit: cannot resolve the host shell for the executable pin: " + err.Error())
+	}
+	h := sha256.Sum256(b)
+	return evalauth.ExecutablePin{Name: filepath.Base(sh), SHA256: "sha256:" + hex.EncodeToString(h[:])}
+}
+
 func Caps() evalauth.Capabilities {
 	return evalauth.Capabilities{Network: "none", Secrets: []string{}, WorkspaceWrite: true, Model: "scripted",
-		Executables: []evalauth.ExecutablePin{{Name: "sh", SHA256: "sha256:" + strings.Repeat("0", 64)}},
+		Executables: []evalauth.ExecutablePin{ShellPin()},
 		Limits:      evalauth.Limits{TimeoutSeconds: 30, MaxMemoryMB: 1024, MaxPIDs: 256, MaxOutputBytes: 1 << 20, MaxCPUSeconds: 30, MaxExecutions: 64}}
 }
 

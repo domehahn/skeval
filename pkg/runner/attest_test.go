@@ -56,13 +56,14 @@ func TestModelCallAttestationAtRunTime(t *testing.T) {
 		}, want{record.StatusFailed, -1}, true},
 		{"wrong nonce", testkit.HappyAgentSpec("a"), true, func(c *testkit.AttestedCall) { c.Payload.Nonce = strings.Repeat("0", 64) }, want{record.StatusFailed, -1}, true},
 		{"output_sha256 of another output", testkit.HappyAgentSpec("a"), true, func(c *testkit.AttestedCall) { c.Output = "a different answer" }, want{record.StatusFailed, -1}, true},
-		// The second call is refused; one call is bound but two were measured, so the record does not verify.
-		{"unattested after attested", twiceAgentSpec(), true, func(c *testkit.AttestedCall) { c.Omit = c.Seq == 1 }, want{record.StatusFailed, 1}, false},
+		// The second call is refused: one call is bound, the refused one is recorded as unanswered (record.Model.Unanswered). The record verifies
+		// as the failed run it is and can never be positive (the verifier refuses a passed run with unanswered requests).
+		{"unattested after attested", twiceAgentSpec(), true, func(c *testkit.AttestedCall) { c.Omit = c.Seq == 1 }, want{record.StatusFailed, 1}, true},
 		{"mixed provider", twiceAgentSpec(), true, func(c *testkit.AttestedCall) {
 			if c.Seq == 1 {
 				c.Payload.Host = "evil.example"
 			}
-		}, want{record.StatusFailed, 1}, false},
+		}, want{record.StatusFailed, 1}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,8 +97,15 @@ func TestModelCallAttestationAtRunTime(t *testing.T) {
 						t.Fatalf("call %d %+v", i, c)
 					}
 				}
-				if tc.verifies && (rec.Model.InputTokens != 7*len(b.Calls) || rec.Model.OutputTokens != 3*len(b.Calls)) {
-					t.Fatalf("usage %d/%d is not the attested usage", rec.Model.InputTokens, rec.Model.OutputTokens)
+				var un record.UnansweredRequests
+				if rec.Model.Unanswered != nil {
+					un = *rec.Model.Unanswered
+				}
+				if tc.verifies && (rec.Model.InputTokens != 7*len(b.Calls)+un.InputTokens || rec.Model.OutputTokens != 3*len(b.Calls)+un.OutputTokens) {
+					t.Fatalf("usage %d/%d is not the attested usage plus the unanswered reservation %+v", rec.Model.InputTokens, rec.Model.OutputTokens, un)
+				}
+				if rec.Model.Requests != len(b.Calls)+un.Requests {
+					t.Fatalf("requests %d = %d bound + %d unanswered", rec.Model.Requests, len(b.Calls), un.Requests)
 				}
 			}
 			in := verifier.Input{Envelope: *env, Spec: tc.spec, Trust: k.Roots(t), Policy: testkit.AgentVerifierPolicy(), ArtifactDir: pkg.TreeDir, VerifierKey: k.Verifier, Now: time.Now()}

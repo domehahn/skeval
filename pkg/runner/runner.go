@@ -276,6 +276,9 @@ func Run(ctx context.Context, cfg *Config) (*record.Record, *dsse.Envelope, erro
 		rec.Model.Requests, rec.Model.InputTokens, rec.Model.OutputTokens = meter.B.Used()
 		rec.Model.ModelID, rec.Model.ModelVersion = meter.ModelID, meter.ModelVersion
 		rec.Model.Binding = meter.Binding()
+		if n, in, out := meter.B.Unanswered(); n > 0 {
+			rec.Model.Unanswered = &record.UnansweredRequests{Requests: n, InputTokens: in, OutputTokens: out}
+		}
 	}
 	rec.Summary = record.Summarize(rec.Tests, required)
 	if rec.ObservationsDigest, rec.ResultsDigest, err = record.DeterministicDigests(rec.Tests); err != nil {

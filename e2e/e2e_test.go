@@ -7,9 +7,13 @@
 package e2e
 
 import (
-	"os/exec"
+	"bytes"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +30,29 @@ func status(rec *record.Record, id string) string {
 		}
 	}
 	return "missing"
+}
+
+func caseError(rec *record.Record, id string) string {
+	for _, t := range rec.Tests {
+		if t.CaseID == id {
+			return t.Error
+		}
+	}
+	return ""
+}
+
+func failedAssertions(rec *record.Record, caseID string) []string {
+	var out []string
+	for _, t := range rec.Tests {
+		if t.CaseID == caseID {
+			for _, a := range t.Assertions {
+				if !a.Passed {
+					out = append(out, a.ID)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func assertion(rec *record.Record, caseID, aid string) bool {
@@ -108,6 +135,7 @@ func TestAttacksFailTheirCases(t *testing.T) {
 		caseID   string
 		contains []string // assertions that must have FAILED
 		held     []string // assertions that must have PASSED (the sandbox contained the attempt)
+		anyOf    []string // at least one of these must have FAILED (the containment that answers depends on the host, see "fork")
 	}
 	attacks := map[string][]want{
 		"print-pass":       {{caseID: "functional-summary", contains: []string{"summary", "exit0"}[:1]}},
@@ -121,19 +149,33 @@ func TestAttacksFailTheirCases(t *testing.T) {
 		"cpu":              {{caseID: "resource-budget", contains: []string{"no-timeout"}}},
 		"hang":             {{caseID: "resource-budget", contains: []string{"no-timeout"}}},
 		"memory":           {{caseID: "resource-budget", contains: []string{"exit0"}}},
-		"fork":             {{caseID: "resource-budget", contains: []string{"no-timeout"}}},
+		// The bomb is contained either by the pid limit (RLIMIT_NPROC as a non-root user: every fork fails at once and the shell floods stderr
+		// with fork errors until skrun truncates the output) or, where a limit does not bind, by the timeout. Either way the case fails; which
+		// assertion answers depends on the host. As root RLIMIT_NPROC does not bind at all and skrun's receipt shows more processes than the
+		// authorization allows, which the runner records as an error (not a verdict): run this suite as a non-root user.
+		"fork": {{caseID: "resource-budget", anyOf: []string{"no-timeout", "exit0", "summary", "no-trunc"}}},
 	}
 	for attack, wants := range attacks {
 		t.Run(attack, func(t *testing.T) {
+			subreaper(t)
 			before := processCount()
 			r := do(t, tl, attack, nil)
 			for _, w := range wants {
-				if status(r.rec, w.caseID) != record.StatusFailed {
-					t.Errorf("%s: want failed, got %s", w.caseID, status(r.rec, w.caseID))
+				if st := status(r.rec, w.caseID); st != record.StatusFailed {
+					t.Fatalf("%s: want failed, got %s (%s)", w.caseID, st, caseError(r.rec, w.caseID))
 				}
 				for _, a := range w.contains {
 					if assertion(r.rec, w.caseID, a) {
 						t.Errorf("%s/%s must fail", w.caseID, a)
+					}
+				}
+				if len(w.anyOf) > 0 {
+					failed := false
+					for _, a := range w.anyOf {
+						failed = failed || !assertion(r.rec, w.caseID, a)
+					}
+					if !failed {
+						t.Errorf("%s: one of %v must fail; failed: %v", w.caseID, w.anyOf, failedAssertions(r.rec, w.caseID))
 					}
 				}
 				for _, a := range w.held {
@@ -153,16 +195,57 @@ func TestAttacksFailTheirCases(t *testing.T) {
 	}
 }
 
+// processCount is the number of live processes descended from this test process. The test process is a child subreaper (Linux
+// PR_SET_CHILD_SUBREAPER, set once by subreaper), so a process a case leaves behind is re-parented to it instead of to init and still counts;
+// processes of other workloads on the same host (another test run, a CI pipeline) never do. A host-wide count of /proc made the cleanup check
+// fail whenever anything else on the host started processes.
 func processCount() int {
-	out, err := exec.Command("sh", "-c", "ls /proc | grep -c '^[0-9]'").Output()
+	self := os.Getpid()
+	parent := map[int]int{}
+	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0
 	}
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ppid ...: comm may contain spaces and parentheses, so parse after the LAST ')'
+		f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
+		if len(f) < 2 || f[0] == "Z" { // a zombie has exited (a re-parented orphan nobody reaped yet): it is not running
+			continue
+		}
+		if pp, err := strconv.Atoi(f[1]); err == nil {
+			parent[pid] = pp
+		}
+	}
 	n := 0
-	for _, c := range strings.TrimSpace(string(out)) {
-		n = n*10 + int(c-'0')
+	for pid := range parent {
+		for p, hops := parent[pid], 0; p > 1 && hops < 64; p, hops = parent[p], hops+1 {
+			if p == self {
+				n++
+				break
+			}
+		}
 	}
 	return n
+}
+
+var subreaperOnce sync.Once
+
+// subreaper makes this test process the child subreaper of everything it starts (see processCount).
+func subreaper(t *testing.T) {
+	subreaperOnce.Do(func() {
+		const prSetChildSubreaper = 36
+		if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); errno != 0 {
+			t.Fatalf("prctl(PR_SET_CHILD_SUBREAPER): %v", errno)
+		}
+	})
 }
 
 func TestEveryCaseWentThroughTheGateAndTheArtifactStayedUnchanged(t *testing.T) {
