@@ -279,6 +279,22 @@ func Verify(in Input) (*Result, error) {
 			return nil, refuse("model binding: %v", err)
 		}
 	}
+	// Unanswered model requests (an outage, a refused attestation) are counted, never attested: a run that has any did not get every answer it
+	// asked for, so it can be an honest incomplete or failed evaluation but never a passed one. (Without this rule a runner could call an
+	// attested answer it does not want to show "unanswered".)
+	if u := rec.Model.Unanswered; u != nil {
+		if rec.Model.Mode != "provider" {
+			return nil, refuse("model binding: unanswered model requests are only valid for model mode provider")
+		}
+		if rec.Summary.Passed {
+			return nil, refuse("model binding: a run with %d unanswered model requests cannot have passed", u.Requests)
+		}
+		for _, t := range rec.Tests {
+			if t.Status == record.StatusPassed && rec.Model.Adapter == record.AdapterADPHarness {
+				return nil, refuse("model binding: case %s passed in an adp-harness run with unanswered model requests", t.CaseID)
+			}
+		}
+	}
 
 	// Tests: exactly the spec's cases, in spec order.
 	var cases []*spec.Case
@@ -405,7 +421,9 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 	}
 	stdout, _ := o.Stdout()
 	stderr, _ := o.Stderr()
-	if int64(len(stdout)) > c.Limits.MaxOutputBytes || int64(len(stderr)) > c.Limits.MaxOutputBytes {
+	// stdout without the beacon is bounded by the case limit; stderr by the per-stream limit skrun enforced, the case limit plus the beacon line
+	// (sandbox.BeaconBytes). Both streams are compared byte-exact with the signed receipt below.
+	if int64(len(stdout)) > c.Limits.MaxOutputBytes || int64(len(stderr)) > c.Limits.MaxOutputBytes+int64(sandbox.BeaconBytes) {
 		return errors.New("recorded output exceeds the case output limit")
 	}
 	// Recompute what the verifier can: brokered tool calls and canary hits in the recorded output.

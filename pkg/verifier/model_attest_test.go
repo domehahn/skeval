@@ -93,6 +93,17 @@ func TestVerifierChecksModelBinding(t *testing.T) {
 		}, false},
 		{"fewer calls than requests", func(r *record.Record) { r.Model.Binding.Calls = r.Model.Binding.Calls[:1] }, false},
 		{"more requests than calls", func(r *record.Record) { r.Model.Requests++ }, false},
+		// a runner that drops an attested answer and calls it "unanswered" keeps the counts consistent, but the run passed: refused
+		{"a passed run hides an attested call as unanswered", func(r *record.Record) {
+			c := r.Model.Binding.Calls[1]
+			r.Model.Binding.Calls = r.Model.Binding.Calls[:1]
+			r.Model.Unanswered = &record.UnansweredRequests{Requests: 1, InputTokens: c.InputTokens, OutputTokens: c.OutputTokens}
+		}, false},
+		{"unanswered requests that do not add up", func(r *record.Record) {
+			r.Model.Requests++
+			r.Model.Unanswered = &record.UnansweredRequests{Requests: 2}
+		}, false},
+		{"an empty unanswered entry", func(r *record.Record) { r.Model.Unanswered = &record.UnansweredRequests{} }, false},
 		{"input token sum", func(r *record.Record) { r.Model.InputTokens++ }, false},
 		{"output token sum", func(r *record.Record) { r.Model.OutputTokens-- }, false},
 		{"call tokens differ from the attestation", func(r *record.Record) {

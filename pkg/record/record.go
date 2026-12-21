@@ -109,6 +109,16 @@ type Model struct {
 	// Binding (model_mode provider only) carries the per-call attestations of the ADP provider service: it binds the run to the provider
 	// configuration that answered (ADP docs/architecture/model-call-attestation.md). Absent when the provider attested nothing.
 	Binding *ModelBinding `json:"binding,omitempty"`
+	// Unanswered (model_mode provider only) counts the requests the provider never answered or whose answer the runner refused, with their
+	// reserved usage. They are part of Requests and of the token totals, have no attestation, and a run with any of them never passes.
+	Unanswered *UnansweredRequests `json:"unanswered,omitempty"`
+}
+
+// UnansweredRequests is the part of a run's model usage that no attestation covers.
+type UnansweredRequests struct {
+	Requests     int `json:"requests"`
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
 }
 
 // ModelBinding is the provider configuration every attested call of the run agrees on, and the calls.

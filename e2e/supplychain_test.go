@@ -104,8 +104,8 @@ type chain struct {
 	evidence skilKey
 	sh       pin
 
-	authFile, receiptFile string
-	twins                 map[string]dsse.Envelope // runner authorization payload -> its skrun-audience twin (both issued by the real skgate)
+	authFile, receiptFile, stdoutFile string
+	twins                             map[string]dsse.Envelope // runner authorization payload -> its skrun-audience twin (both issued by the real skgate)
 }
 
 type tools struct{ skil, skrun, skgate string }
@@ -198,25 +198,32 @@ func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *c
 	}
 	c.sh = pin{path: sh, sha: fileSHA(t, sh), name: filepath.Base(sh)}
 
-	decKey, decPub := filepath.Join(c.dir, "decision.key"), filepath.Join(c.dir, "decision.pub")
-	c.must(tl.skgate, "keygen", "--out", decKey, "--pub-out", decPub)
-
-	// skgate signs the Evaluation Authorizations with the evaluation-authorizer key the skeval trust roots know (testkit's Authorizer key)
-	evalKeyFile := filepath.Join(c.dir, "evaluation-authorizer.key")
-	if err := os.WriteFile(evalKeyFile, []byte(hex.EncodeToString(c.k.Authorizer)), 0o600); err != nil {
+	// `skgate serve --production` refuses file keys: the decision key and the evaluation-authorizer key (testkit's Authorizer key, which the skeval
+	// trust roots know) are Transit keys at one loopback Transit stand-in. Only the PUBLIC decision key leaves it (what skrun pins).
+	_, decPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transit := newTransitKeys(t, map[string]ed25519.PrivateKey{"skgate-decision": decPriv, "skgate-evaluation-authorizer": c.k.Authorizer})
+	decPub := filepath.Join(c.dir, "decision.pub")
+	if err := os.WriteFile(decPub, []byte(hex.EncodeToString(decPriv.Public().(ed25519.PublicKey))+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	baseline := testkit.BaselineSpec("spec-author")
 	specD, _ := baseline.Digest()
 	suiteD, _ := baseline.SuitesDigest()
 	evPub, _ := base64.StdEncoding.DecodeString(c.evidence.pub)
+	authorPub, _ := base64.StdEncoding.DecodeString(c.author.pub)
 	vPub := c.k.Verifier.Public().(ed25519.PublicKey)
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "supplychain", "environments": []string{"production"},
-		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": true, "require_tree_digest": true, "require_evaluation": true},
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": true, "require_tree_digest": true, "require_evaluation": true,
+			"require_sbom": true},
+		// production invariants of skgate (docs/PRODUCTION_INVARIANTS.md there): a valid evidence signature alone never admits; the builder's
+		// in-toto provenance about exactly this package digest is verified too, and the signed evidence must carry the per-skill SBOM.
+		"signatures":   map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{"filesystem_write"}},
-		"provenance":   map[string]any{"required": false},
+		"provenance":   map[string]any{"required": true},
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{c.sh.name}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false,
 			"timeout_seconds": 20, "max_output_bytes": 1 << 20, "require_executable_pins": true,
@@ -227,6 +234,7 @@ func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *c
 	}
 	trust := writeTrustBundle(t, c.dir, []map[string]any{
 		{"id": c.evidence.id, "algorithm": "ed25519", "purpose": "evidence-provider", "public_key_pem": pemOf(evPub)},
+		{"id": c.author.id, "algorithm": "ed25519", "purpose": "builder", "public_key_pem": pemOf(authorPub)},
 		{"id": dsse.KeyID(vPub), "algorithm": "ed25519", "purpose": "evaluation-verifier", "public_key_pem": pemOf(vPub)},
 	}, nil)
 	if mutatePolicy != nil {
@@ -238,8 +246,8 @@ func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *c
 		t.Fatal(err)
 	}
 	addr := freeAddr(t)
-	cmd := exec.Command(tl.skgate, append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", decKey, "--evaluation-authorizer-key-file", evalKeyFile, "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data")}, trust.args()...)...)
-	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+adminTok, "SKGATE_RUNNER_TOKEN="+runnerTok, "SKGATE_AUTHORIZER_TOKEN="+authzTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+issuerTok)
+	cmd := exec.Command(tl.skgate, append([]string{"serve", "--production", "--policy", polFile, "--decision-key-transit", transit.URL, "--evaluation-authorizer-key-transit-key", "skgate-evaluation-authorizer", "--gate-id", "skeval-e2e", "--addr", addr, "--data-dir", filepath.Join(c.dir, "skgate-data")}, trust.args()...)...)
+	cmd.Env = append(os.Environ(), "SKGATE_API_TOKEN="+adminTok, "SKGATE_RUNNER_TOKEN="+runnerTok, "SKGATE_AUTHORIZER_TOKEN="+authzTok, "SKGATE_EVALUATION_ISSUER_TOKEN="+issuerTok, "SKGATE_TRANSIT_TOKEN="+transit.Token)
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {
@@ -495,6 +503,10 @@ func (c *chain) admitAs(name string, pkg *testkit.Package, evidenceFile string, 
 		c.t.Fatal(err)
 	}
 	evd := map[string]any{"subject_digest": pkg.PackageDigest, "security_evidence": json.RawMessage(eb)}
+	// the builder's provenance that emit() created next to the evidence (signatures.required + provenance.required)
+	if prov, err := os.ReadFile(filepath.Join(filepath.Dir(evidenceFile), "prov.json")); err == nil {
+		evd["dsse_envelope"] = json.RawMessage(prov)
+	}
 	if ve != nil {
 		evd["verified_evaluation"] = json.RawMessage(ve)
 	}
@@ -573,7 +585,8 @@ func TestSupplyChainEndToEnd(t *testing.T) {
 
 	// 4. real skrun --production --package of the same skill
 	rc := c.runProduction(pkg, d, "run-1")
-	if rc.Result != "SUCCESS" || rc.IsolationBackend != "linux-bubblewrap" || !strings.Contains(rc.Stdout, "summary: lines=3") || rc.Aborted != "" || rc.ArtifactDigest != pkg.TreeDigest || rc.Mode != "" {
+	if rc.SchemaVersion != "skrun.receipt/v2" || rc.Result != "SUCCESS" || rc.IsolationBackend != "linux-bubblewrap" || !strings.Contains(rc.Stdout, "summary: lines=3") ||
+		rc.AbortReason != "" || rc.TreeDigest != pkg.TreeDigest || rc.PackageDigest != pkg.PackageDigest || rc.Mode != "" || rc.DecisionID != d.DecisionID || rc.StdoutDigest == "" {
 		t.Fatalf("production run: %+v", rc)
 	}
 	// 4b. the authorization is single use: a second run of the same authorization (another attempt) is refused and runs nothing
@@ -608,16 +621,24 @@ func (c *chain) get(path, tok string) (int, []byte) {
 	return resp.StatusCode, raw
 }
 
+// receiptView is the payload of skrun's production receipt v2 (DSSE application/vnd.skrun.receipt.v2+json, signed by the receipt key). It carries
+// digests of the output, never the output; Stdout is the command's stdout as `skrun exec --stdout-file` wrote it, whose sha256 must be the
+// signed stdout_digest.
 type receiptView struct {
+	SchemaVersion    string `json:"schema_version"`
 	Result           string `json:"result"`
 	IsolationBackend string `json:"isolation_backend"`
-	Stdout           string `json:"stdout"`
-	Aborted          string `json:"aborted"`
-	ArtifactDigest   string `json:"artifact_digest"`
+	AbortReason      string `json:"abort_reason"`
+	TreeDigest       string `json:"tree_digest"`
+	PackageDigest    string `json:"package_digest"`
 	Mode             string `json:"mode"`
 	DecisionID       string `json:"decision_id"`
 	AuthorizationID  string `json:"authorization_id"`
+	StdoutDigest     string `json:"stdout_digest"`
+	Stdout           string `json:"-"`
 }
+
+const skrunReceiptV2 = "application/vnd.skrun.receipt.v2+json"
 
 // runProduction turns the ALLOW decision into an execution authorization (authorizer role) and runs the skill with the real `skrun exec --production --package`.
 func (c *chain) runProduction(pkg *testkit.Package, d decision, runID string) receiptView {
@@ -634,11 +655,28 @@ func (c *chain) runProduction(pkg *testkit.Package, d decision, runID string) re
 	if err != nil {
 		t.Fatalf("skrun exec --production: %v\n%s\nskgate: %s", err, out, c.skgate.log.String())
 	}
-	var rc receiptView
+	var env dsse.Envelope
 	b, _ := os.ReadFile(c.receiptFile)
-	if err := json.Unmarshal(b, &rc); err != nil {
+	if err := json.Unmarshal(b, &env); err != nil {
 		t.Fatal(err)
 	}
+	rpub := c.k.Receipt.Public().(ed25519.PublicKey)
+	payload, _, err := dsse.Verify(env, skrunReceiptV2, map[string]ed25519.PublicKey{dsse.KeyID(rpub): rpub})
+	if err != nil {
+		t.Fatalf("production receipt: %v\n%s", err, b)
+	}
+	var rc receiptView
+	if err := json.Unmarshal(payload, &rc); err != nil {
+		t.Fatal(err)
+	}
+	so, err := os.ReadFile(c.stdoutFile)
+	if err != nil {
+		t.Fatalf("stdout file: %v\n%s", err, out)
+	}
+	if sum := sha256.Sum256(so); "sha256:"+hex.EncodeToString(sum[:]) != rc.StdoutDigest {
+		t.Fatalf("the stdout file is not what the signed receipt's stdout_digest covers")
+	}
+	rc.Stdout = string(so)
 	return rc
 }
 
@@ -657,11 +695,12 @@ func (c *chain) runSkrunProduction(pkg *testkit.Package, runID, authOverride str
 		_ = os.WriteFile(rkey, []byte(hex.EncodeToString(c.k.Receipt)), 0o600)
 	}
 	c.receiptFile = filepath.Join(c.dir, "receipt-"+runID+".json")
+	c.stdoutFile = filepath.Join(c.dir, fmt.Sprintf("stdout-%s-%d.txt", runID, time.Now().UnixNano())) // skrun refuses an existing file
 	auth := c.authFile
 	if authOverride != "" {
 		auth = authOverride
 	}
 	return c.try(c.tl.skrun, "exec", "--production", "--environment", "production", "--authorization", auth, "--run-id", runID, "--skgate-url", c.skgate.url,
 		"--skgate-key-file", c.skgate.pubFile, "--skgate-token-file", tok, "--package", pkg.Tgz, "--artifact-dir", pkg.TreeDir, "--workspace", ws,
-		"--receipt", c.receiptFile, "--sign-key-file", rkey, "--capture-output", "--recheck-interval", "0", "--", c.sh.path, "/artifact/scripts/run.sh", "budget")
+		"--receipt", c.receiptFile, "--sign-key-file", rkey, "--stdout-file", c.stdoutFile, "--recheck-interval", "1s", "--", c.sh.path, "/artifact/scripts/run.sh", "budget")
 }

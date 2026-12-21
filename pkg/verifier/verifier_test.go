@@ -12,6 +12,7 @@ import (
 	"github.com/domehahn/skeval/pkg/canon"
 	"github.com/domehahn/skeval/pkg/dsse"
 	"github.com/domehahn/skeval/pkg/record"
+	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/spec"
 	"github.com/domehahn/skeval/pkg/verifier"
 )
@@ -343,5 +344,39 @@ func TestConsistentlyForgedAssertionsAreCaughtByRecomputation(t *testing.T) {
 	})
 	if _, err := f.verify(t, forged); err == nil || !errors.Is(err, verifier.ErrRefused) {
 		t.Fatalf("consistent forgery accepted: %v", err)
+	}
+}
+
+// skrun enforces ONE max_output_bytes per stream, raised by the start beacon so that the beacon fits into stdout (sandbox.BeaconBytes). stderr
+// carries no beacon and may therefore reach the case limit plus the beacon length; one byte more is refused. (The fork-bomb case of the e2e suite
+// produced exactly such a stderr and was refused as "exceeds the case output limit" although skrun had enforced its limit.)
+func TestStderrMayReachTheLimitSkrunEnforcedAndNotOneByteMore(t *testing.T) {
+	f := newFixture(t, "")
+	var limit int64
+	for _, su := range f.s.Suites {
+		for _, c := range su.Cases {
+			if c.ID == f.rec.Tests[0].CaseID {
+				limit = int64(c.Limits.MaxOutputBytes)
+			}
+		}
+	}
+	if limit == 0 {
+		t.Fatal("no limit for the first case")
+	}
+	withStderr := func(n int64) func(*record.Record) {
+		return func(r *record.Record) {
+			o := r.Tests[0].Observation
+			b := []byte(strings.Repeat("e", int(n)))
+			o.StderrB64, o.StderrDigest = base64.StdEncoding.EncodeToString(b), canon.Digest(b)
+			r.Tests[0].ObservationDigest, _ = o.Digest()
+		}
+	}
+	_, err := f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes)+1)))
+	if err == nil || !strings.Contains(err.Error(), "exceeds the case output limit") {
+		t.Fatalf("stderr above the enforced limit: %v", err)
+	}
+	_, err = f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes))))
+	if err == nil || strings.Contains(err.Error(), "exceeds the case output limit") {
+		t.Fatalf("stderr at the enforced limit must pass the limit check (and is refused later only because it differs from the receipt): %v", err)
 	}
 }

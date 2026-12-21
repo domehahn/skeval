@@ -229,7 +229,9 @@ func TestReplayedAuthorizationsAreRefused(t *testing.T) {
 	}
 
 	// 3. real skrun: an Evaluation Authorization is refused outright by `exec --production`
-	if out, err := c.runSkrunProduction(pkg, "replay-run", twinFile); err == nil || !strings.Contains(out, "refus") && !strings.Contains(out, "payloadType") && !strings.Contains(out, "signed") {
+	// (skrun names the kind it refuses: "this is an Evaluation Authorization, which authorizes an evaluation run ... never a productive execution")
+	if out, err := c.runSkrunProduction(pkg, "replay-run", twinFile); err == nil || !strings.Contains(out, "refus") && !strings.Contains(out, "payloadType") && !strings.Contains(out, "signed") &&
+		!strings.Contains(out, "never a productive execution") {
 		t.Fatalf("skrun --production accepted an evaluation authorization: %v %s", err, out)
 	}
 }

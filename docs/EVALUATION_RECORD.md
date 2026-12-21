@@ -164,7 +164,13 @@ THE MODEL IS A TEST DOUBLE (`scriptedTestProvider`, scripted tool calls over loo
 runner called a provider, but no real model decided anything.
 Run with the three binaries above plus `SKEVAL_ADP_DRIVER_PYTHON` (python with ADP's dependencies), `SKEVAL_ADP_REPO` (ADP checkout) and
 `SKEVAL_ADP_SANDBOX_IMAGE` (a local image pinned by digest, e.g. `docker image inspect python:3-alpine --format '{{index .RepoDigests 0}}'`; Docker
-with the `runsc` runtime); optional `SKEVAL_BIN`. ADP's sandbox refuses to run commands as root: when the tests run as root, `SKEVAL_ADP_RUN_AS` names
+with the `runsc` runtime); optional `SKEVAL_BIN`. The production skgate of these tests satisfies skgate's production invariants (its docs/PRODUCTION_INVARIANTS.md): the decision
+key and the evaluation-authorizer key are Transit keys (a loopback Transit stand-in, `e2e/transit_helper_test.go`), the gate has a `--gate-id`, the policy
+requires the SBOM, the artifact signature and the builder's provenance (submitted as `dsse_envelope`), pins the adp-harness driver
+(`evaluation.adp_harness.driver_digests`) and authorizes the test double's model-call attestation key and provider configuration
+(`evaluation.provider_model.attestation`); the test double signs one attestation per answer with testkit's stand-in key (model id
+`skeval-e2e-scripted-test-double`), so the attestation proves which test double answered, never that a real model did. ADP's sandbox refuses to run
+commands as root: when the tests run as root, `SKEVAL_ADP_RUN_AS` names
 a non-root user in the docker group that `skeval run` (and so the driver) runs as; the test hands the operator files of `skeval run` to that user. The
 docker CLI works in the driver's environment (`PATH`, `HOME=/nonexistent`) without further configuration for a local daemon and a local image.
 
@@ -172,9 +178,15 @@ docker CLI works in the driver's environment (`PATH`, `HOME=/nonexistent`) witho
 
 ```
 # build skil (feat/evidence-pipeline) and skrun (main) into a temp dir, then:
-SKEVAL_SKIL_BIN=... SKEVAL_SKRUN_BIN=... go test ./...              # skips the real tests loudly when unset or not on linux
+SKEVAL_SKIL_BIN=... SKEVAL_SKRUN_BIN=... go test ./...              # skips the real tests loudly when unset or not on linux; run as a NON-root user
 scripts/linux-test.sh ./...                                         # builds/uses the skeval-linux-test image (bubblewrap, python3) and runs there
 ```
+
+Run the real sandbox tests as a non-root user: skrun bounds the process count with RLIMIT_NPROC, which does not bind root, so as root the
+fork-bomb case reaches thousands of processes, skrun's receipt shows more than the authorization allows and the runner records an error instead of
+a verdict. The executable pin is the host's `sh` as it resolves (`testkit.ShellPin`: base name and sha256 after symlinks, e.g. `dash`), because
+skrun refuses a command whose resolved file the authorization does not pin. The cleanup check counts only processes descended from the test
+process (a child subreaper), not every process of the host.
 
 `scripts/Dockerfile.linux-test` builds the image: `golang`, `bubblewrap`, `python3`, skil and skrun built from source. The container needs
 `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --cap-add SYS_ADMIN` so that
@@ -294,7 +306,15 @@ verifier does). A provider that attests nothing (a mock, a generic gateway) runs
 purpose `model-provider-attestation` (the ADP provider service's own key; one purpose per key as for every root); its payload parses strictly and
 equals the binding's provider, host, project, model_ref, model and registry_digest and the call's nonce, output_sha256 and token counts; the nonce
 is the derivation for the call's `seq` and the record's authorization digest (an attestation replayed from another run does not fit); seqs are
-`0..len-1`; `len(calls) == model.requests`; the token sums equal `model.input_tokens/output_tokens`. Any failure refuses the record. A record
+`0..len-1`; `len(calls) + unanswered.requests == model.requests`; the attested token sums plus the unanswered reservation equal
+`model.input_tokens/output_tokens`. Any failure refuses the record.
+
+**Unanswered requests.** A request the provider never answered (an outage, a timeout, an error) or whose answer the runner refused (attestation)
+stays charged to the budget at its reserved worst case and is recorded in `model.unanswered {requests, input_tokens, output_tokens}`
+(absent when every request was answered). It has no attestation. A record with unanswered requests verifies as the incomplete or failed run it is,
+but never as a passed one: the verifier refuses a record whose summary passed, or an adp-harness record with a passed case, when it has unanswered
+requests (otherwise a runner could call an attested answer it does not want to show "unanswered"). Before this, a provider outage after one
+attested answer made the record unverifiable instead of an honest incomplete evaluation. A record
 without a binding verifies as before, but its Verified Evaluation has no `model_binding`, so a consumer that requires an attested provider (skgate,
 `evaluation.provider_model.attestation`) refuses it. The Verified Evaluation then carries:
 

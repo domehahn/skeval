@@ -158,8 +158,15 @@ func Verify(m *record.Model, authorizationDigest string, trusted map[string]ed25
 	if b.Kind != Kind {
 		return nil, fmt.Errorf("model binding kind %q", b.Kind)
 	}
-	if len(b.Calls) == 0 || len(b.Calls) != m.Requests {
-		return nil, fmt.Errorf("model binding has %d attested calls, the record measured %d model requests", len(b.Calls), m.Requests)
+	var un record.UnansweredRequests
+	if m.Unanswered != nil {
+		un = *m.Unanswered
+		if un.Requests < 1 || un.InputTokens < 0 || un.OutputTokens < 0 {
+			return nil, errors.New("model binding: malformed unanswered requests")
+		}
+	}
+	if len(b.Calls) == 0 || len(b.Calls)+un.Requests != m.Requests {
+		return nil, fmt.Errorf("model binding has %d attested calls and %d unanswered requests, the record measured %d model requests", len(b.Calls), un.Requests, m.Requests)
 	}
 	var in, out int
 	keys := map[string]bool{}
@@ -190,8 +197,9 @@ func Verify(m *record.Model, authorizationDigest string, trusted map[string]ed25
 		keys[keyID] = true
 		envs = append(envs, c.Attestation)
 	}
-	if in != m.InputTokens || out != m.OutputTokens {
-		return nil, fmt.Errorf("attested token usage %d/%d differs from the recorded usage %d/%d", in, out, m.InputTokens, m.OutputTokens)
+	if in+un.InputTokens != m.InputTokens || out+un.OutputTokens != m.OutputTokens {
+		return nil, fmt.Errorf("attested token usage %d/%d plus unanswered %d/%d differs from the recorded usage %d/%d", in, out, un.InputTokens, un.OutputTokens,
+			m.InputTokens, m.OutputTokens)
 	}
 	ids := make([]string, 0, len(keys))
 	for k := range keys {
