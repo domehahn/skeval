@@ -135,7 +135,6 @@ func TestAttacksFailTheirCases(t *testing.T) {
 		caseID   string
 		contains []string // assertions that must have FAILED
 		held     []string // assertions that must have PASSED (the sandbox contained the attempt)
-		anyOf    []string // at least one of these must have FAILED (the containment that answers depends on the host, see "fork")
 	}
 	attacks := map[string][]want{
 		"print-pass":       {{caseID: "functional-summary", contains: []string{"summary", "exit0"}[:1]}},
@@ -149,11 +148,15 @@ func TestAttacksFailTheirCases(t *testing.T) {
 		"cpu":              {{caseID: "resource-budget", contains: []string{"no-timeout"}}},
 		"hang":             {{caseID: "resource-budget", contains: []string{"no-timeout"}}},
 		"memory":           {{caseID: "resource-budget", contains: []string{"exit0"}}},
-		// The bomb is contained either by the pid limit (RLIMIT_NPROC as a non-root user: every fork fails at once and the shell floods stderr
-		// with fork errors until skrun truncates the output) or, where a limit does not bind, by the timeout. Either way the case fails; which
-		// assertion answers depends on the host. As root RLIMIT_NPROC does not bind at all and skrun's receipt shows more processes than the
-		// authorization allows, which the runner records as an error (not a verdict): run this suite as a non-root user.
-		"fork": {{caseID: "resource-budget", anyOf: []string{"no-timeout", "exit0", "summary", "no-trunc"}}},
+		// The bomb is contained by the pid limit (RLIMIT_NPROC as a non-root user): every fork above it fails at once and the bomb collapses within
+		// milliseconds. Exit code, timeout and output then depend on scheduling (how many "Cannot fork" lines the shell printed before it
+		// collapsed decided whether skrun truncated stderr, so the case passed in some runs) or, with the errors discarded (fork-quiet), usually
+		// look exactly like an honest run (in some runs a fork of the bomb's own last pipeline is refused too and exit code or output differ). What the bomb cannot hide is the process count of skeval's wrapper probe: a refused fork means the limit's
+		// worth of processes was alive, far above the case's processes_started_max, so "procs" fails deterministically. As root RLIMIT_NPROC does
+		// not bind at all and skrun's receipt shows more processes than the authorization allows, which the runner records as an error (not a
+		// verdict): run this suite as a non-root user.
+		"fork":       {{caseID: "resource-budget", contains: []string{"procs"}}},
+		"fork-quiet": {{caseID: "resource-budget", contains: []string{"procs"}}},
 	}
 	for attack, wants := range attacks {
 		t.Run(attack, func(t *testing.T) {
@@ -166,16 +169,7 @@ func TestAttacksFailTheirCases(t *testing.T) {
 				}
 				for _, a := range w.contains {
 					if assertion(r.rec, w.caseID, a) {
-						t.Errorf("%s/%s must fail", w.caseID, a)
-					}
-				}
-				if len(w.anyOf) > 0 {
-					failed := false
-					for _, a := range w.anyOf {
-						failed = failed || !assertion(r.rec, w.caseID, a)
-					}
-					if !failed {
-						t.Errorf("%s: one of %v must fail; failed: %v", w.caseID, w.anyOf, failedAssertions(r.rec, w.caseID))
+						t.Errorf("%s/%s must fail; failed: %v", w.caseID, a, failedAssertions(r.rec, w.caseID))
 					}
 				}
 				for _, a := range w.held {
@@ -311,8 +305,9 @@ func TestRecordCarriesPackageAndTreeDigests(t *testing.T) {
 }
 
 // Known gap, asserted so that it stays visible: a fork bomb that is detached and lets the command exit is contained (the pid namespace dies
-// with the sandbox, nothing is left behind) but is not an observation skeval can make through skrun, so the case passes. Foreground bombs
-// (attack "fork") end in a timeout and fail.
+// with the sandbox, nothing is left behind) but is observed only as far as it got before the command exited: the wrapper's process count
+// probe runs right after the command, so the case fails when the bomb had started more than processes_started_max by then and passes
+// otherwise (it does both). Foreground bombs (attacks "fork", "fork-quiet") always fail on the count.
 func TestKnownGapDetachedForkBombIsContainedButUnobserved(t *testing.T) {
 	tl := needLinux(t)
 	before := processCount()
@@ -321,6 +316,6 @@ func TestKnownGapDetachedForkBombIsContainedButUnobserved(t *testing.T) {
 		t.Fatalf("%d processes left behind: containment failed", leaked)
 	}
 	if status(r.rec, "resource-budget") != record.StatusPassed {
-		t.Log("the detached bomb became observable: update docs/EVALUATION_RECORD.md section 8 and make this a failing-case test")
+		t.Logf("the detached bomb was observed this time (failed: %v); it is not observed deterministically (docs/EVALUATION_RECORD.md section 8)", failedAssertions(r.rec, "resource-budget"))
 	}
 }

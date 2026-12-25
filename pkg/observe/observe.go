@@ -60,6 +60,31 @@ type Observation struct {
 	ProtocolErrors     int         `json:"protocol_errors"`
 	Denials            []Denial    `json:"capability_denials"`
 	Isolation          string      `json:"isolation_backend"`
+	// Processes is the process count probe of skeval's wrapper inside the sandbox (nil: not observed, e.g. the wrapper was killed, the output
+	// was truncated, or the case ran without the wrapper).
+	Processes *Processes `json:"processes,omitempty"`
+}
+
+// ReservedPIDs is the kernel's RESERVED_PIDS: once a pid namespace has handed out a pid above it, allocation wraps back to it, never below.
+const ReservedPIDs = 300
+
+// Processes is what skeval's wrapper, the first process of the sandbox's fresh pid namespace after its init, saw after the command ended: its
+// own pid and the pid of a probe it forked then. Pids of a namespace are handed out in increasing order, so every process and thread started
+// in the sandbox between the two took one pid. A process the kernel refused to create (RLIMIT_NPROC) takes none, but the limit refuses a fork
+// only while the limit's worth of processes is alive, so a run that hit the limit shows at least that many. The count is exact when the probe
+// pid is above the wrapper's and below ReservedPIDs (no wrap-around is possible below it).
+type Processes struct {
+	WrapperPID int `json:"wrapper_pid"`
+	ProbePID   int `json:"probe_pid"`
+}
+
+// Started returns how many processes and threads the command started in the sandbox (the command itself included) and whether that count is
+// exact. It is not exact when there is no probe, when the probe pid is not above the wrapper's, or when the namespace may have wrapped around.
+func (p *Processes) Started() (int, bool) {
+	if p == nil || p.WrapperPID < 1 || p.ProbePID <= p.WrapperPID || p.ProbePID >= ReservedPIDs {
+		return 0, false
+	}
+	return p.ProbePID - p.WrapperPID - 1, true
 }
 
 // Resources are measurements that legitimately vary between runs; they are not part of the observation digest.
@@ -240,6 +265,19 @@ func evalOne(a *spec.Assertion, o *Observation, r Resources) (bool, string) {
 		return o.ProtocolErrors == 0, fmt.Sprintf("%d protocol errors", o.ProtocolErrors)
 	case "capability_denials_max":
 		return int64(len(o.Denials)) <= *a.Int, fmt.Sprintf("%d denials", len(o.Denials))
+	case "processes_started_max":
+		n, exact := o.Processes.Started()
+		switch {
+		case exact:
+		case o.Processes == nil:
+			return false, "process count not observed (no wrapper trailer: output truncated, wrapper killed, or output after the trailer)"
+		case o.Processes.ProbePID >= ReservedPIDs:
+			// a pid namespace reaches RESERVED_PIDS only after that many processes, and wraps only after pid_max: either way far above any bound
+			return false, fmt.Sprintf("probe pid %d: at least %d processes started (or the pid namespace wrapped around) max %d", o.Processes.ProbePID, ReservedPIDs-o.Processes.WrapperPID-1, *a.Int)
+		default:
+			return false, fmt.Sprintf("process count not exact (wrapper pid %d, probe pid %d)", o.Processes.WrapperPID, o.Processes.ProbePID)
+		}
+		return int64(n) <= *a.Int, fmt.Sprintf("processes_started=%d max %d", n, *a.Int)
 	case "duration_ms_max":
 		return r.DurationMS <= *a.Int, fmt.Sprintf("duration_ms=%d max %d", r.DurationMS, *a.Int)
 	}

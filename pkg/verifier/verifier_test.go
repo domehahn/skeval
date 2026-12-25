@@ -11,6 +11,7 @@ import (
 	"github.com/domehahn/skeval/internal/testkit"
 	"github.com/domehahn/skeval/pkg/canon"
 	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/observe"
 	"github.com/domehahn/skeval/pkg/record"
 	"github.com/domehahn/skeval/pkg/sandbox"
 	"github.com/domehahn/skeval/pkg/spec"
@@ -130,6 +131,18 @@ func TestTamperedRecordsAreRefused(t *testing.T) {
 		"harness digest":     func(r *record.Record) { r.Harness.Digest = "sha256:" + strings.Repeat("e", 64) },
 		"drop receipt":       func(r *record.Record) { r.Tests[0].Execution.Receipt = nil },
 		"counts":             func(r *record.Record) { r.Summary.Counts.Passed += 3 },
+		// The process count is re-derived from the wrapper's trailer in the signed receipt: lowering it (or dropping it) in a consistent
+		// observation is refused.
+		"lower the process count": func(r *record.Record) {
+			o := r.Tests[0].Observation
+			o.Processes = &observe.Processes{WrapperPID: 2, ProbePID: 3}
+			r.Tests[0].ObservationDigest, _ = o.Digest()
+		},
+		"drop the process count": func(r *record.Record) {
+			o := r.Tests[0].Observation
+			o.Processes = nil
+			r.Tests[0].ObservationDigest, _ = o.Digest()
+		},
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -347,8 +360,8 @@ func TestConsistentlyForgedAssertionsAreCaughtByRecomputation(t *testing.T) {
 	}
 }
 
-// skrun enforces ONE max_output_bytes per stream, raised by the start beacon so that the beacon fits into stdout (sandbox.BeaconBytes). stderr
-// carries no beacon and may therefore reach the case limit plus the beacon length; one byte more is refused. (The fork-bomb case of the e2e suite
+// skrun enforces ONE max_output_bytes per stream, raised by the start beacon and the end trailer so that both fit into stdout (sandbox.BeaconBytes,
+// sandbox.TrailerBytes). stderr carries neither and may therefore reach the case limit plus both lengths; one byte more is refused. (The fork-bomb case of the e2e suite
 // produced exactly such a stderr and was refused as "exceeds the case output limit" although skrun had enforced its limit.)
 func TestStderrMayReachTheLimitSkrunEnforcedAndNotOneByteMore(t *testing.T) {
 	f := newFixture(t, "")
@@ -371,11 +384,11 @@ func TestStderrMayReachTheLimitSkrunEnforcedAndNotOneByteMore(t *testing.T) {
 			r.Tests[0].ObservationDigest, _ = o.Digest()
 		}
 	}
-	_, err := f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes)+1)))
+	_, err := f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes+sandbox.TrailerBytes)+1)))
 	if err == nil || !strings.Contains(err.Error(), "exceeds the case output limit") {
 		t.Fatalf("stderr above the enforced limit: %v", err)
 	}
-	_, err = f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes))))
+	_, err = f.verify(t, resign(t, f, withStderr(limit+int64(sandbox.BeaconBytes+sandbox.TrailerBytes))))
 	if err == nil || strings.Contains(err.Error(), "exceeds the case output limit") {
 		t.Fatalf("stderr at the enforced limit must pass the limit check (and is refused later only because it differs from the receipt): %v", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/domehahn/skeval/pkg/observe"
 	"github.com/domehahn/skeval/pkg/sandbox"
 )
 
@@ -23,6 +24,10 @@ const FakeBackend = "fake-test"
 
 // BridgeFake is what the fake reports as its bridge: not native, so the verifier refuses it unless a unit test explicitly allows non-native mode.
 const BridgeFake = "fake-test"
+
+// FakeProcesses is the process count the fake reports: the honest fixture's count under skrun (wrapper pid 2, the skill's shell and one command
+// substitution, probe pid 5). The fake does NOT count processes (it runs on the host, outside any pid namespace); a Hook can change it.
+var FakeProcesses = observe.Processes{WrapperPID: 2, ProbePID: 5}
 
 type Fake struct {
 	ReceiptKey ed25519.PrivateKey
@@ -57,6 +62,10 @@ func (f *Fake) Run(ctx context.Context, j sandbox.Job) (*sandbox.Result, error) 
 		stdout, res.OutputTruncated = stdout[:j.MaxOutputBytes], true
 	}
 	res.Stdout, res.Stderr = append([]byte(nil), stdout...), errb.Bytes()
+	if !res.TimedOut && !res.OutputTruncated {
+		p := FakeProcesses
+		res.Processes = &p
+	}
 	if f.Hook != nil {
 		f.Hook(res)
 	}
@@ -68,6 +77,9 @@ func (f *Fake) Run(ctx context.Context, j sandbox.Job) (*sandbox.Result, error) 
 		IsolationBackend: FakeBackend, StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(), Result: "SUCCESS", ExitCode: res.ExitCode,
 		TimedOut: res.TimedOut, OutputTruncated: res.OutputTruncated, Stdout: "skeval-start-fake\n" + string(res.Stdout), Stderr: string(res.Stderr),
 		DeniedActions: []sandbox.SkDenied{}}
+	if res.Processes != nil {
+		rc.Stdout += sandbox.Trailer("skeval-start-fake", *res.Processes)
+	}
 	rc.StdoutDigest, rc.StderrDigest = sum([]byte(rc.Stdout)), sum([]byte(rc.Stderr))
 	raw, err := sandbox.SignReceipt(f.ReceiptKey, rc)
 	if err != nil {

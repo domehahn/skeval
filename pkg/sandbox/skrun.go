@@ -16,12 +16,63 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/domehahn/skeval/pkg/observe"
 )
 
 // BeaconBytes is the length of the start beacon line ("skeval-start-" + 24 hex + "\n") the wrapper prints before the command. skrun enforces one
 // max_output_bytes per stream, so the case limit is raised by BeaconBytes for skrun to fit the beacon into stdout; stderr, which carries no
 // beacon, can therefore reach the case limit plus BeaconBytes under skrun's enforcement (the verifier allows exactly that, nothing more).
 const BeaconBytes = len("skeval-start-") + 24 + 1
+
+// TrailerBytes is the length of the end trailer ("\n" + nonce + " end " + wrapper pid + " " + probe pid, both as 7 digits, + "\n") the wrapper
+// prints after the command has ended (see observe.Processes). skrun's per-stream limit is raised by it as well, so the case limit stays what the
+// skill's own output may use.
+const TrailerBytes = 1 + BeaconBytes - 1 + len(" end ") + 7 + 1 + 7 + 1
+
+// trailerMarker is the text that starts the end trailer of the run whose start beacon is nonce.
+func trailerMarker(nonce string) string { return nonce + " end " }
+
+// SplitTrailer takes the wrapper's end trailer off stdout (the output after the start beacon nonce). The trailer is accepted only if its marker
+// occurs exactly once and it is exactly the last bytes of stdout; otherwise stdout is returned unchanged and the process count is nil (not
+// observed): a skill that prints a trailer of its own, writes after the wrapper's, or fills the output limit gets no count, never a lower one.
+// The adapter and the verifier both use it.
+func SplitTrailer(stdout, nonce string) (string, *observe.Processes) {
+	m := trailerMarker(nonce)
+	if nonce == "" || strings.Count(stdout, m) != 1 {
+		return stdout, nil
+	}
+	i := strings.LastIndex(stdout, "\n"+m)
+	if i < 0 {
+		return stdout, nil
+	}
+	t := stdout[i+1+len(m):] // "WWWWWWW PPPPPPP\n"
+	if len(t) != 16 || t[7] != ' ' || t[15] != '\n' {
+		return stdout, nil
+	}
+	w, ok1 := digits(t[:7])
+	p, ok2 := digits(t[8:15])
+	if !ok1 || !ok2 {
+		return stdout, nil
+	}
+	return stdout[:i], &observe.Processes{WrapperPID: w, ProbePID: p}
+}
+
+func digits(s string) (int, bool) {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// Trailer renders the end trailer the wrapper prints (tests and the fake sandbox use it to produce the real format).
+func Trailer(nonce string, p observe.Processes) string {
+	return fmt.Sprintf("\n%s%07d %07d\n", trailerMarker(nonce), p.WrapperPID, p.ProbePID)
+}
 
 // BridgeNative is the only way skeval drives skrun: `skrun exec --evaluation` (docs/EVALUATION_AUTHORIZATION.md section 7). There is no other bridge:
 // skeval never starts anything through `skrun exec --production`, never asks a gate for an ALLOW-shaped authorization and holds no minting key.
@@ -236,8 +287,11 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("command %q not found on the sandbox system path: %w", j.Command, err)
 	}
-	// Start beacon: a wrapper applies the per-case memory limit and prints a random nonce BEFORE it execs the real command. A sandbox that failed to
+	// Start beacon: a wrapper applies the per-case memory limit and prints a random nonce BEFORE it starts the real command. A sandbox that failed to
 	// start prints no nonce, so its failure can never be mistaken for a skill that ran and "did nothing wrong".
+	// End trailer: the wrapper does not exec the command but waits for it, then forks a probe and prints its own pid and the probe's (see
+	// observe.Processes): the process count of the run. A fork the process limit refused leaves no other trace (the shell's "Cannot fork" goes to a
+	// stderr the skill may discard), so without the count a contained fork bomb ends like an honest run. The wrapper exits with the command's status.
 	var nb [12]byte
 	_, _ = rand.Read(nb[:])
 	nonce := "skeval-start-" + hex.EncodeToString(nb[:])
@@ -246,11 +300,11 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 	if j.MaxMemoryMB > 0 {
 		script += fmt.Sprintf("ulimit -v %d || exit 97; ", j.MaxMemoryMB*1024)
 	}
-	script += `printf '%s\n' "$1"; shift; exec "$@"`
+	script += `printf '%s\n' "$1"; n="$1"; shift; "$@"; rc=$?; : & p=$!; wait "$p"; printf '\n%s end %07d %07d\n' "$n" "$$" "$p"; exit "$rc"`
 
 	// What skrun will enforce for this execution (the grant, narrowed to this case) and therefore the policy digest its receipt must carry.
 	timeout := minInt(nonZero(j.TimeoutSeconds, g.TimeoutSeconds), g.TimeoutSeconds)
-	out := j.MaxOutputBytes + beacon
+	out := j.MaxOutputBytes + beacon + int64(TrailerBytes)
 	if out > g.MaxOutputBytes {
 		out = g.MaxOutputBytes
 	}
@@ -335,9 +389,11 @@ func (s *Skrun) Run(ctx context.Context, j Job) (*Result, error) {
 		return nil, fmt.Errorf("sandbox did not start the command (no start beacon); result=%s exit=%d error=%q stdout=%q stderr=%q", rc.Result, rc.ExitCode, rc.Error, truncate(rc.Stdout, 200), truncate(rc.Stderr, 300))
 	}
 	rc.Stdout = strings.TrimPrefix(rc.Stdout, nonce+"\n")
+	var procs *observe.Processes
+	rc.Stdout, procs = SplitTrailer(rc.Stdout, nonce)
 	a, w := s.Paths(j)
 	res := &Result{
-		ExitCode: rc.ExitCode, TimedOut: rc.TimedOut, OutputTruncated: rc.OutputTruncated,
+		ExitCode: rc.ExitCode, TimedOut: rc.TimedOut, OutputTruncated: rc.OutputTruncated, Processes: procs,
 		Stdout: []byte(rc.Stdout), Stderr: []byte(rc.Stderr), Backend: rc.IsolationBackend, Bridge: BridgeNative,
 		PolicyDigest: polDigest, ExecutionID: rc.ExecutionID, Receipt: raw, ArtifactPath: a, WorkspacePath: w, Duration: time.Since(started),
 		AuthorizationID: rc.EvaluationAuthorizationID, AuthorizationDigest: rc.EvaluationAuthorizationDigest,

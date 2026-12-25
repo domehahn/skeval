@@ -22,7 +22,7 @@ const ToolCallPrefix = "@@skeval:tool-call "
 func Digest() string {
 	d, _ := canon.DigestOf(map[string]any{
 		"version": record.HarnessVersion, "assertion_kinds": spec.AssertionKinds(), "tool_call_prefix": ToolCallPrefix,
-		"canary": "sha256(spec|case|id)", "start_beacon": "v1", "model_delivery": "in/model.json",
+		"canary": "sha256(spec|case|id)", "start_beacon": "v1", "end_trailer": "v1 (wrapper pid, probe pid)", "model_delivery": "in/model.json",
 	})
 	return d
 }

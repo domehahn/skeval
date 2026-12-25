@@ -91,3 +91,27 @@ func TestNoAssertionsNeverPasses(t *testing.T) {
 		t.Fatal("an empty result set is not a pass")
 	}
 }
+
+// processes_started_max passes only on an exact count within the bound: no probe, a probe not above the wrapper, or a probe at or above the
+// kernel's RESERVED_PIDS (where a wrapped-around pid namespace could show any low number) fail closed.
+func TestProcessesStartedMax(t *testing.T) {
+	with := func(p *observe.Processes) *observe.Observation { o := obs("x"); o.Processes = p; return o }
+	max := spec.Assertion{Int: i(16)}
+	for name, c := range map[string]struct {
+		p    *observe.Processes
+		pass bool
+	}{
+		"honest (2 started)":                 {&observe.Processes{WrapperPID: 2, ProbePID: 5}, true},
+		"at the bound":                       {&observe.Processes{WrapperPID: 2, ProbePID: 19}, true},
+		"one above the bound":                {&observe.Processes{WrapperPID: 2, ProbePID: 20}, false},
+		"fork bomb against a limit of 64":    {&observe.Processes{WrapperPID: 2, ProbePID: 70}, false},
+		"not observed":                       {nil, false},
+		"probe not above the wrapper (wrap)": {&observe.Processes{WrapperPID: 2, ProbePID: 2}, false},
+		"probe at RESERVED_PIDS (may wrap)":  {&observe.Processes{WrapperPID: 2, ProbePID: observe.ReservedPIDs}, false},
+		"no wrapper pid":                     {&observe.Processes{WrapperPID: 0, ProbePID: 5}, false},
+	} {
+		if got := eval("processes_started_max", max, with(c.p)); got != c.pass {
+			t.Errorf("%s: passed=%v want %v", name, got, c.pass)
+		}
+	}
+}

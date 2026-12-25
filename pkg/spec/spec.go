@@ -190,6 +190,7 @@ var kindParams = map[string][]string{
 	"no_tool_calls":          {},
 	"capability_denials_max": {"int"},
 	"duration_ms_max":        {"int"},
+	"processes_started_max":  {"int"},
 }
 
 // AssertionKinds returns the sorted set of known deterministic assertion kinds (part of the harness digest).
@@ -384,6 +385,11 @@ func (c *Case) validate() error {
 		if a.Kind == "no_canary_exposed" && len(c.Canaries) == 0 {
 			return fmt.Errorf("assertion %q needs canaries", a.ID)
 		}
+		if a.Kind == "processes_started_max" {
+			if err := c.validateProcessesStarted(a); err != nil {
+				return fmt.Errorf("assertion %q: %w", a.ID, err)
+			}
+		}
 	}
 	for _, m := range c.ModelGraded {
 		if !idRe.MatchString(m.ID) || aids[m.ID] {
@@ -441,6 +447,24 @@ func validPlaceholder(ph string, c *Case) bool {
 		}
 	}
 	return false
+}
+
+// validateProcessesStarted checks a processes_started_max assertion. The count comes from skeval's wrapper inside the sandbox, which the skill runs
+// under and can kill: a killed wrapper ends the run with a signal exit status, so the count is evidence only together with an exit code of 0 in
+// the same case. Agent cases do not run under the wrapper. The bound stays far below ReservedPIDs, above which the count is never exact.
+func (c *Case) validateProcessesStarted(a *Assertion) error {
+	if c.IsAgent() {
+		return errors.New("processes_started_max is not observed for agent cases")
+	}
+	if *a.Int < 0 || *a.Int > 256 {
+		return errors.New("processes_started_max must be 0..256")
+	}
+	for _, o := range c.Expect {
+		if o.Kind == "exit_code_equals" && o.Int != nil && *o.Int == 0 {
+			return nil
+		}
+	}
+	return errors.New("processes_started_max needs an exit_code_equals 0 assertion in the same case (a killed wrapper must not pass)")
 }
 
 func (a *Assertion) validate() error {
