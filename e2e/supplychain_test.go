@@ -220,11 +220,14 @@ func setupWith(t *testing.T, mutatePolicy func(c *chain, pol map[string]any)) *c
 		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": true, "require_tree_digest": true, "require_evaluation": true,
 			"require_sbom": true},
 		// production invariants of skgate (docs/PRODUCTION_INVARIANTS.md there): a valid evidence signature alone never admits; the builder's
-		// in-toto provenance about exactly this package digest is verified too, and the signed evidence must carry the per-skill SBOM.
-		"signatures":   map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true},
-		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{"filesystem_write"}},
-		"provenance":   map[string]any{"required": true},
-		"risk":         map[string]any{"maximum": "medium"},
+		// in-toto provenance about exactly this package digest is verified too, and the signed evidence must carry the per-skill SBOM. The
+		// production baseline (same document, "Production baseline", skgate PR #16): `serve --production` refuses a policy that does not deny
+		// arbitrary_shell, unrestricted_network and unrestricted_secret_access, or that admits external_api/filesystem_write without approval.
+		"signatures": map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true},
+		"capabilities": map[string]any{"deny": []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"},
+			"approval_required": []string{"external_api", "filesystem_write"}},
+		"provenance": map[string]any{"required": true},
+		"risk":       map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{c.sh.name}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false,
 			"timeout_seconds": 20, "max_output_bytes": 1 << 20, "require_executable_pins": true,
 			"executables": map[string]any{c.sh.name: map[string]string{"path": c.sh.path, "sha256": c.sh.sha}}},
