@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/domehahn/skeval/internal/testkit"
 	"github.com/domehahn/skeval/pkg/dsse"
+	"github.com/domehahn/skeval/pkg/observe"
 	"github.com/domehahn/skeval/pkg/sandbox"
 )
 
@@ -57,7 +59,7 @@ func shPath() string {
 // policyDigest recomputes what the adapter expects skrun to enforce for e.job (the grant narrowed to the job).
 func (e *env) policyDigest() string {
 	p := sandbox.SkPolicy{SchemaVersion: "1.0.0", ArtifactDigest: tree, AllowedCommands: []string{filepath.Base(shPath())}, AllowedSecrets: []string{}, TimeoutSeconds: 5,
-		MaxOutputBytes: 100 + int64(len("skeval-start-")+24+1), ResourceLimits: &sandbox.SkLimits{MaxMemoryMB: 256, MaxPIDs: 64, MaxFDs: 256, MaxCPUSeconds: 30}}
+		MaxOutputBytes: 100 + int64(sandbox.BeaconBytes+sandbox.TrailerBytes), ResourceLimits: &sandbox.SkLimits{MaxMemoryMB: 256, MaxPIDs: 64, MaxFDs: 256, MaxCPUSeconds: 30}}
 	b, _ := json.Marshal(p)
 	return sum(string(b))
 }
@@ -168,5 +170,38 @@ func TestAdapterNeverUsesTheProductionEnvelope(t *testing.T) {
 	}
 	if sandbox.BridgeNative != "skrun-evaluation-mode" {
 		t.Fatal("bridge name")
+	}
+}
+
+// The end trailer is taken off stdout only when it is exactly this run's, exactly once and exactly at the end; anything else leaves stdout as it
+// is and gives no process count (never a lower one).
+func TestSplitTrailer(t *testing.T) {
+	const nonce = "skeval-start-0123456789abcdef01234567"
+	real := sandbox.Trailer(nonce, observe.Processes{WrapperPID: 2, ProbePID: 5})
+	if len(real) != sandbox.TrailerBytes || len(nonce)+1 != sandbox.BeaconBytes {
+		t.Fatalf("trailer %d bytes, TrailerBytes %d", len(real), sandbox.TrailerBytes)
+	}
+	cases := map[string]struct {
+		in, out string
+		want    *observe.Processes
+	}{
+		"honest":                      {in: "summary\n" + real, out: "summary\n", want: &observe.Processes{WrapperPID: 2, ProbePID: 5}},
+		"no newline before trailer":   {in: "summary" + real, out: "summary", want: &observe.Processes{WrapperPID: 2, ProbePID: 5}},
+		"empty output":                {in: real, out: "", want: &observe.Processes{WrapperPID: 2, ProbePID: 5}},
+		"no trailer (wrapper died)":   {in: "summary\n", out: "summary\n"},
+		"truncated trailer":           {in: "summary\n" + real[:30], out: "summary\n" + real[:30]},
+		"output after the trailer":    {in: "x" + real + "late\n", out: "x" + real + "late\n"},
+		"forged trailer before":       {in: sandbox.Trailer(nonce, observe.Processes{WrapperPID: 2, ProbePID: 3}) + real, out: sandbox.Trailer(nonce, observe.Processes{WrapperPID: 2, ProbePID: 3}) + real},
+		"marker printed by the skill": {in: nonce + " end \n" + real, out: nonce + " end \n" + real},
+		"another run's trailer":       {in: "x" + sandbox.Trailer("skeval-start-ffffffffffffffffffffffff", observe.Processes{WrapperPID: 2, ProbePID: 5}), out: "x" + sandbox.Trailer("skeval-start-ffffffffffffffffffffffff", observe.Processes{WrapperPID: 2, ProbePID: 5})},
+		"not digits":                  {in: "x\n" + nonce + " end 00000x2 0000005\n", out: "x\n" + nonce + " end 00000x2 0000005\n"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, got := sandbox.SplitTrailer(c.in, nonce)
+			if out != c.out || !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("got %q %+v, want %q %+v", out, got, c.out, c.want)
+			}
+		})
 	}
 }

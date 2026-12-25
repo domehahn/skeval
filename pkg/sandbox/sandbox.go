@@ -5,6 +5,8 @@ package sandbox
 import (
 	"context"
 	"time"
+
+	"github.com/domehahn/skeval/pkg/observe"
 )
 
 // Job is one command to run against a read-only artifact tree with a runner-owned workspace.
@@ -48,11 +50,13 @@ type Result struct {
 	TimedOut        bool
 	OutputTruncated bool
 	Stdout, Stderr  []byte
-	Denials         []Denial
-	Backend         string
-	Bridge          string
-	PolicyDigest    string
-	ExecutionID     string
+	// Processes is the wrapper's process count probe (nil: not observed).
+	Processes    *observe.Processes
+	Denials      []Denial
+	Backend      string
+	Bridge       string
+	PolicyDigest string
+	ExecutionID  string
 	// AuthorizationID/Digest are what skrun's signed receipt says authorized the run.
 	AuthorizationID, AuthorizationDigest string
 	Receipt                              []byte // signed execution record, verifiable with the runtime-receipt key

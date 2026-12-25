@@ -2,6 +2,18 @@
 
 ## Unreleased (WP6: digest parity and grader hardening)
 
+### Process count: a contained fork bomb no longer passes the resource case (security fix)
+
+- The e2e test `TestAttacksFailTheirCases/fork` failed intermittently because the fork bomb's `resource-budget` case PASSED in some runs: the bomb
+  is contained by RLIMIT_NPROC within milliseconds, then exits 0 with the right output, and the case failed only when enough "Cannot fork" lines
+  made skrun truncate stderr. With the errors discarded (`2>/dev/null`) it passed every time. Nothing skeval observed showed the process limit.
+- skeval's in-sandbox wrapper no longer execs the command: it waits for it, forks a probe and prints an end trailer with its own pid and the
+  probe's (fresh pid namespace, increasing pids). New observation `processes` (`observe.Processes`), new assertion `processes_started_max`
+  (exact count only below the kernel's RESERVED_PIDS; fails closed otherwise; requires `exit_code_equals 0` in the case; not for agent cases).
+  The verifier re-derives the count from the signed receipt (`sandbox.SplitTrailer`) and allows stdout/stderr the trailer's size.
+- The baseline `resource-budget` case asserts `processes_started_max 16` (honest fixture: 2). New attack fixture `fork-quiet`.
+- Observation digests change for every case run through skrun (new member), and skrun's narrowed `max_output_bytes` (policy digest) grows by `sandbox.TrailerBytes`.
+
 ### Tree digest (`pkg/treedigest`) conforms to skillspec `docs/tree-digest.md` (spec_version 1)
 
 - The 86 skillspec vectors are vendored in `pkg/treedigest/testdata/skillspec/tree-digest.json`, pinned to skillspec commit `6713047`

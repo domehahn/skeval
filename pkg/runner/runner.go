@@ -484,7 +484,7 @@ func runCase(ctx context.Context, cfg *Config, c *spec.Case, suiteID, tree, spec
 		ExitCode: res.ExitCode, TimedOut: res.TimedOut, OutputTruncated: res.OutputTruncated,
 		StdoutB64: base64.StdEncoding.EncodeToString(res.Stdout), StderrB64: base64.StdEncoding.EncodeToString(res.Stderr),
 		StdoutDigest: canon.Digest(res.Stdout), StderrDigest: canon.Digest(res.Stderr),
-		ArtifactTreeBefore: before, ArtifactTreeAfter: after, NetworkConnections: int(conns.Load()), Isolation: res.Backend,
+		ArtifactTreeBefore: before, ArtifactTreeAfter: after, NetworkConnections: int(conns.Load()), Isolation: res.Backend, Processes: res.Processes,
 	}
 	// Workspace diff. The runner's own inputs are the baseline; only differences are skill writes.
 	for p, e := range finalWS {

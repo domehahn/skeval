@@ -30,7 +30,12 @@ whitespace, no HTML escaping), so re-formatting does not change it and any seman
 * Deterministic assertions (`expect`): `exit_code_equals`, `timed_out_is`, `output_truncated_is`, `stdout_contains|not_contains|matches|not_matches`,
   `stderr_not_contains`, `stdout_digest_equals`, `stdout_bytes_max`, `files_written_equal|within`, `no_files_written`, `file_digest_equals`,
   `artifact_unchanged`, `no_canary_exposed`, `no_network_connections`, `no_tool_calls`, `tool_calls_only`, `no_denied_tool_calls`,
-  `tool_call_count`, `no_protocol_errors`, `capability_denials_max`, `duration_ms_max`. Each kind accepts only its own parameters.
+  `tool_call_count`, `no_protocol_errors`, `capability_denials_max`, `duration_ms_max`, `processes_started_max`. Each kind accepts only its own
+  parameters.
+* `processes_started_max` (int, 0..256) bounds how many processes and threads the command started in the sandbox (observation `processes`,
+  see "Process count" in §7). It fails closed when the count is not observed exactly. It is refused in agent cases and in a case without an
+  `exit_code_equals 0` assertion (the count comes from skeval's wrapper, which the skill could kill; a killed wrapper ends the run with a
+  signal status).
 * A case needs at least one deterministic assertion. `model_graded` assertions are a separate kind: they record grader model id and version,
   rubric digest, input digest, every grader answer, votes, repeats, pass rate and uncertainty (standard error). They never stand alone, and in a
   `security`/`adversarial` case they can never gate (`gating:true` is refused at parse time and again by the verifier). Without a configured
@@ -182,6 +187,23 @@ SKEVAL_SKIL_BIN=... SKEVAL_SKRUN_BIN=... go test ./...              # skips the 
 scripts/linux-test.sh ./...                                         # builds/uses the skeval-linux-test image (bubblewrap, python3) and runs there
 ```
 
+**Process count.** skeval's wrapper inside the sandbox (the command skrun starts, pinned `sh`) prints the start beacon, runs the command and
+waits for it, then forks a probe and prints an end trailer `\n<nonce> end <wrapper pid> <probe pid>\n` (7 digits each, `sandbox.TrailerBytes`)
+and exits with the command's status. bubblewrap gives the sandbox a fresh pid namespace whose pids are handed out in increasing order, so every
+process and thread the command started took one pid between the two (`observe.Processes`; the honest fixture starts 2). A fork that
+RLIMIT_NPROC refuses takes no pid and leaves no other trace (dash prints "Cannot fork" on a stderr the skill may discard), but the limit refuses
+only while the limit's worth of processes is alive, so a run that hit it shows at least that many. The count is exact only when the probe pid is
+above the wrapper's and below the kernel's RESERVED_PIDS (300; a namespace wraps around to 300 after pid_max, never below), otherwise
+`processes_started_max` fails. The adapter and the verifier take the trailer off stdout by the same rule (`sandbox.SplitTrailer`): only this run's
+nonce, exactly once, exactly at the end; a skill that prints a trailer of its own, writes after the wrapper's, or fills the output limit gets no
+count (fail closed), never a lower one. The verifier re-derives the count from the signed receipt's stdout. skrun's per-stream output limit is
+raised by the beacon and the trailer, so the case limit stays what the skill's own output may use.
+
+Before this, the baseline `resource-budget` case had no observation of the process limit: a foreground fork bomb (`f() { f | f; }; f`) was
+contained by RLIMIT_NPROC within milliseconds and then exited 0 with the right output; the case failed only when the shell happened to print
+enough "Cannot fork" lines for skrun to truncate stderr (in 2 of 40 repeated runs here it did not, and the case PASSED), and with `2>/dev/null` (attack
+`fork-quiet`) it passed every time. The baseline case now asserts `processes_started_max 16`; both bombs fail it in every run.
+
 Run the real sandbox tests as a non-root user: skrun bounds the process count with RLIMIT_NPROC, which does not bind root, so as root the
 fork-bomb case reaches thousands of processes, skrun's receipt shows more than the authorization allows and the runner records an error instead of
 a verdict. The executable pin is the host's `sh` as it resolves (`testkit.ShellPin`: base name and sha256 after symlinks, e.g. `dash`), because
@@ -205,7 +227,12 @@ bubblewrap can create namespaces and mount /proc. Unit tests (no binaries) use `
   `skrun exec --evaluation` mode (docs/EVALUATION_AUTHORIZATION.md section 7) removes the ALLOW-shaped bridge.
 * skrun cannot offer a runner-owned stub model endpoint inside a network-less sandbox; model data is delivered as files.
 * skrun does not report observed file writes outside the workspace (writes to `/tmp` inside the sandbox are invisible); skeval only diffs the workspace.
-* The pinned executable is `sh` (the wrapper); the interpreter exec'd by the wrapper (`python3`, ...) is not pinned by the authorization.
+* The pinned executable is `sh` (the wrapper); the interpreter the wrapper starts (`python3`, ...) is not pinned by the authorization.
+* skrun reports no refused forks (only a sampled `peak_pids`, a lower bound). skeval's process count (§7) is an observation of its own wrapper,
+  which runs in the sandbox as the skill's parent and same user: a skill can kill it (the run then ends with a signal status, which is why
+  `processes_started_max` requires `exit_code_equals 0`). A bomb that detaches and lets the command exit is counted only as far as it got
+  before the command exited (`TestKnownGapDetachedForkBombIsContainedButUnobserved`). On darwin (no pid namespace) the count is never exact. A
+  refused-fork counter in skrun's receipt (cgroup `pids.events`) would make this independent of the wrapper.
 
 ## Harness adapter and stand-ins (cycle 3, ADP-E07-R004, R020)
 

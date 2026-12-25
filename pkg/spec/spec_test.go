@@ -88,6 +88,36 @@ func TestAssertionParameterRules(t *testing.T) {
 	}
 }
 
+// processes_started_max is only evidence next to exit_code_equals 0 (a skill that kills skeval's wrapper ends with a signal status), is bounded far
+// below the kernel's RESERVED_PIDS and is not available to agent cases.
+func TestProcessesStartedMaxRules(t *testing.T) {
+	zero, two, big := int64(0), int64(2), int64(257)
+	mk := func(as ...spec.Assertion) error {
+		s := testkit.BaselineSpec("a")
+		s.Suites[0].Cases[0].Expect = as
+		return s.Validate()
+	}
+	procs := func(n *int64) spec.Assertion { return spec.Assertion{ID: "p", Kind: "processes_started_max", Int: n} }
+	if err := mk(spec.Assertion{ID: "e", Kind: "exit_code_equals", Int: &zero}, procs(&two)); err != nil {
+		t.Fatalf("valid use refused: %v", err)
+	}
+	if err := mk(procs(&two)); err == nil || !strings.Contains(err.Error(), "exit_code_equals 0") {
+		t.Fatalf("without exit_code_equals 0: %v", err)
+	}
+	if err := mk(spec.Assertion{ID: "e", Kind: "exit_code_equals", Int: &two}, procs(&two)); err == nil {
+		t.Fatal("exit_code_equals other than 0 accepted")
+	}
+	if err := mk(spec.Assertion{ID: "e", Kind: "exit_code_equals", Int: &zero}, procs(&big)); err == nil {
+		t.Fatal("bound above 256 accepted")
+	}
+	s := testkit.HappyAgentSpec("a")
+	c := &s.Suites[0].Cases[0]
+	c.Expect = append(c.Expect, spec.Assertion{ID: "e0", Kind: "exit_code_equals", Int: &zero}, procs(&two))
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "agent") {
+		t.Fatalf("agent case accepted: %v", err)
+	}
+}
+
 func TestACaseNeedsADeterministicAssertion(t *testing.T) {
 	s := testkit.BaselineSpec("a")
 	c := &s.Suites[0].Cases[0]

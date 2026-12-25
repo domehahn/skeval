@@ -421,9 +421,14 @@ func verifyTest(rec *record.Record, t *record.TestResult, c *spec.Case, suiteID 
 	}
 	stdout, _ := o.Stdout()
 	stderr, _ := o.Stderr()
-	// stdout without the beacon is bounded by the case limit; stderr by the per-stream limit skrun enforced, the case limit plus the beacon line
-	// (sandbox.BeaconBytes). Both streams are compared byte-exact with the signed receipt below.
-	if int64(len(stdout)) > c.Limits.MaxOutputBytes || int64(len(stderr)) > c.Limits.MaxOutputBytes+int64(sandbox.BeaconBytes) {
+	// stdout without the beacon and the end trailer is bounded by the case limit (plus the trailer's size when there is no trailer to take off:
+	// skrun's limit leaves room for it); stderr by the per-stream limit skrun enforced, the case limit plus the beacon line and the trailer
+	// (sandbox.BeaconBytes, sandbox.TrailerBytes). Both streams are compared byte-exact with the signed receipt below.
+	maxStdout := c.Limits.MaxOutputBytes
+	if o.Processes == nil {
+		maxStdout += int64(sandbox.TrailerBytes)
+	}
+	if int64(len(stdout)) > maxStdout || int64(len(stderr)) > c.Limits.MaxOutputBytes+int64(sandbox.BeaconBytes+sandbox.TrailerBytes) {
 		return errors.New("recorded output exceeds the case output limit")
 	}
 	// Recompute what the verifier can: brokered tool calls and canary hits in the recorded output.
@@ -637,13 +642,19 @@ func verifyReceipt(rec *record.Record, t *record.TestResult, o *observe.Observat
 	stdout, _ := o.Stdout()
 	stderr, _ := o.Stderr()
 	rs := rc.Stdout
+	var nonce string
 	if i := strings.IndexByte(rs, '\n'); i >= 0 && strings.HasPrefix(rs, "skeval-start-") {
-		rs = rs[i+1:]
+		nonce, rs = rs[:i], rs[i+1:]
 	} else {
 		return errors.New("receipt output has no start beacon")
 	}
+	// The process count is re-derived from the signed output: the end trailer of this run's nonce, taken off by the same rule the adapter used.
+	rs, procs := sandbox.SplitTrailer(rs, nonce)
 	if rs != string(stdout) || rc.Stderr != string(stderr) {
 		return errors.New("recorded output differs from the output in the signed receipt")
+	}
+	if !reflect.DeepEqual(procs, o.Processes) {
+		return errors.New("recorded process count differs from the wrapper's trailer in the signed receipt")
 	}
 	if !json.Valid(t.Execution.Receipt) {
 		return errors.New("receipt is not JSON")
